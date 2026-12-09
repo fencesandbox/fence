@@ -103,7 +103,7 @@ func evaluateShellHookRequest(request shellHookRequest, fenceExePath string, ext
 	if isPureCDCommand(trimmed) || isTrustedFencedCommand(trimmed, fenceExePath, extraFenceArgs) {
 		return shellHookResult{}, false, nil
 	}
-	if isAlreadyFencedCommand(trimmed, fenceExePath) {
+	if isAlreadyFencedCommand(trimmed, request.CWD, fenceExePath) {
 		return shellHookResult{
 			Decision: hookShellDeny,
 			Reason:   untrustedFenceCommandReason,
@@ -218,7 +218,7 @@ func isPureCDCommand(command string) bool {
 	return sandbox.IsPureCDCommand(command)
 }
 
-func isAlreadyFencedCommand(command, fenceExePath string) bool {
+func isAlreadyFencedCommand(command, commandCWD, fenceExePath string) bool {
 	cleanFenceExePath := ""
 	resolvedFenceExePath := ""
 	if fenceExePath != "" {
@@ -245,6 +245,9 @@ func isAlreadyFencedCommand(command, fenceExePath string) bool {
 			return false
 		}
 		cleanExec := filepath.Clean(execToken)
+		if !filepath.IsAbs(cleanExec) && commandCWD != "" {
+			cleanExec = filepath.Clean(filepath.Join(commandCWD, cleanExec))
+		}
 		if cleanFenceExePath != "" && cleanExec == cleanFenceExePath {
 			return true
 		}
@@ -263,11 +266,11 @@ func isAlreadyFencedCommand(command, fenceExePath string) bool {
 	return matched || truncated
 }
 
-func denyUntrustedFenceCommand(decision toolcall.Decision, fenceExePath string) toolcall.Decision {
+func denyUntrustedFenceCommand(decision toolcall.Decision, commandCWD, fenceExePath string) toolcall.Decision {
 	if decision.Outcome != toolcall.OutcomeAllow || decision.Domain != toolcall.DomainCommand {
 		return decision
 	}
-	if !isAlreadyFencedCommand(strings.TrimSpace(decision.Value), fenceExePath) {
+	if !isAlreadyFencedCommand(strings.TrimSpace(decision.Value), commandCWD, fenceExePath) {
 		return decision
 	}
 
