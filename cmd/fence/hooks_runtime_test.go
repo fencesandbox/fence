@@ -1,6 +1,11 @@
 package main
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
 func TestIsPureCDCommand(t *testing.T) {
 	testCases := []struct {
@@ -135,6 +140,9 @@ func TestIsAlreadyFencedCommand_LiteralLaunchers(t *testing.T) {
 		{name: "command substitution", command: "$(fence --settings weaker.json -c id)", want: true},
 		{name: "leading env assignment", command: "FENCE_SANDBOX=0 fence -c id", want: true},
 		{name: "chained fence invocation", command: "echo ok && fence --settings weaker.json -c id", want: true},
+		{name: "unrelated path ending in fence", command: "/tmp/fence -c id", want: false},
+		{name: "relative unrelated fence binary", command: "./fence --version", want: false},
+		{name: "excessive wrapper depth fails closed", command: strings.Repeat("env ", 30) + "id", want: true},
 	}
 
 	for _, tc := range testCases {
@@ -143,5 +151,21 @@ func TestIsAlreadyFencedCommand_LiteralLaunchers(t *testing.T) {
 				t.Fatalf("isAlreadyFencedCommand() = %v, want %v for %q", got, tc.want, tc.command)
 			}
 		})
+	}
+}
+
+func TestIsAlreadyFencedCommand_SymlinkToConfiguredFence(t *testing.T) {
+	dir := t.TempDir()
+	realBin := filepath.Join(dir, "fence-real")
+	if err := os.WriteFile(realBin, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatalf("write fake binary: %v", err)
+	}
+	symlinkBin := filepath.Join(dir, "fence-link")
+	if err := os.Symlink(realBin, symlinkBin); err != nil {
+		t.Fatalf("symlink fake binary: %v", err)
+	}
+
+	if !isAlreadyFencedCommand(symlinkBin+" -c id", realBin) {
+		t.Fatalf("expected symlink %q -> %q to be detected as Fence", symlinkBin, realBin)
 	}
 }

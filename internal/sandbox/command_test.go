@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -384,9 +385,9 @@ func TestParseShellCommand(t *testing.T) {
 		{"ls | grep foo", []string{"ls", "grep foo"}},
 		{"ls && pwd || echo fail; date", []string{"ls", "pwd", "echo fail", "date"}},
 
-		// Quotes should be preserved
-		{`echo "hello && world"`, []string{`echo "hello && world"`}},
-		{`echo 'a; b'`, []string{`echo 'a; b'`}},
+		// Quoted arguments keep delimiters inside a single command
+		{`echo "hello && world"`, []string{`echo hello && world`}},
+		{`echo 'a; b'`, []string{`echo a; b`}},
 
 		// Parentheses (subshells) are unwrapped into their constituent commands
 		{"(ls && pwd)", []string{"ls", "pwd"}},
@@ -395,8 +396,8 @@ func TestParseShellCommand(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.input, func(t *testing.T) {
 			result := parseShellCommand(tt.input)
-			if len(result) != len(tt.expected) {
-				t.Fatalf("expected %d commands %v, got %d: %v", len(tt.expected), tt.expected, len(result), result)
+			if !slices.Equal(result, tt.expected) {
+				t.Fatalf("parseShellCommand(%q) = %#v, want %#v", tt.input, result, tt.expected)
 			}
 		})
 	}
@@ -995,6 +996,9 @@ func TestCheckCommand_CommandWrappers(t *testing.T) {
 		{"chrt", "chrt -f 10 git push origin main", true},
 		{"taskset", "taskset -c 0 git push origin main", true},
 		{"sudo with flags and env", "sudo -u root -E FOO=1 git push origin main", true},
+		{"sudo with -B and -N flags", "sudo -B -N git push origin main", true},
+		{"sudo -e edit does not execute command", "sudo -e git push", false},
+		{"sudo --edit does not execute command", "sudo --edit git push", false},
 		{"doas", "doas -u root git push origin main", true},
 		{"xargs basic", "echo main | xargs git push origin", true},
 		{"xargs flags", "echo main | xargs -0 -n 1 -I{} git push origin {}", true},
@@ -1040,16 +1044,47 @@ func TestCheckCommand_WrapperItselfDeniedAndDepthCap(t *testing.T) {
 		t.Fatal("expected env ls to be blocked when env itself is denied")
 	}
 
-	// Ensure excessive wrapper nesting terminates cleanly without panic.
-	deep := strings.Repeat("env ", 30) + "git status"
-	noDenyCfg := &config.Config{
+	// Excessive wrapper nesting must fail closed when command policy is active,
+	// so deep chains cannot hide denied commands beyond the depth cap.
+	denyGitPushCfg := &config.Config{
 		Command: config.CommandConfig{
 			Deny:        []string{"git push"},
 			UseDefaults: boolPtr(false),
 		},
 	}
-	if err := CheckCommand(deep, noDenyCfg); err != nil {
-		t.Fatalf("expected deep allowed wrapper chain to succeed, got: %v", err)
+	deepDenied := strings.Repeat("env ", 30) + "git push origin main"
+	if err := CheckCommand(deepDenied, denyGitPushCfg); err == nil {
+		t.Fatal("expected deeply nested env chain hiding git push to fail closed")
+	}
+	deepAllowedName := strings.Repeat("env ", 30) + "git status"
+	if err := CheckCommand(deepAllowedName, denyGitPushCfg); err == nil {
+		t.Fatal("expected deeply nested env chain exceeding depth cap to fail closed")
+	}
+
+	// Deep env -S splitting exceeding maxEnvSplitDepth must also fail closed.
+	nestedEnvSplit := "git push origin main"
+	for range maxEnvSplitDepth + 2 {
+		nestedEnvSplit = "-S '" + strings.ReplaceAll(nestedEnvSplit, "'", `'\''`) + "'"
+	}
+	if err := CheckCommand("env "+nestedEnvSplit, denyGitPushCfg); err == nil {
+		t.Fatal("expected deeply nested env -S chain exceeding split depth to fail closed")
+	}
+
+	// A wrapper chain right at maxCommandExpandDepth terminating in a non-wrapper
+	// allowed command must still succeed without false-positive truncation.
+	exactDepth := strings.Repeat("env ", maxCommandExpandDepth) + "git status"
+	if err := CheckCommand(exactDepth, denyGitPushCfg); err != nil {
+		t.Fatalf("expected wrapper chain at exact depth cap to succeed, got: %v", err)
+	}
+
+	// When no command policy is active at all, deep wrapper chains terminate cleanly.
+	noPolicyCfg := &config.Config{
+		Command: config.CommandConfig{
+			UseDefaults: boolPtr(false),
+		},
+	}
+	if err := CheckCommand(deepAllowedName, noPolicyCfg); err != nil {
+		t.Fatalf("expected deep wrapper chain with no active policy to succeed, got: %v", err)
 	}
 }
 
@@ -1076,6 +1111,13 @@ func TestCheckSSHCommand_SubstitutionsWrappersAndFailClosed(t *testing.T) {
 		{"remote subshell", `ssh server.example.com '(ls && rm -rf /)'`, true},
 		{"remote leading env assignment", `ssh server.example.com 'PATH=/tmp ls'`, true},
 		{"remote export declaration", `ssh server.example.com 'export FOO=1'`, true},
+		{"remote if clause", `ssh server.example.com 'if true; then ls; fi'`, true},
+		{"remote for loop", `ssh server.example.com 'for x in a; do ls; done'`, true},
+		{"remote while loop", `ssh server.example.com 'while false; do ls; done'`, true},
+		{"remote brace block", `ssh server.example.com '{ ls; }'`, true},
+		{"remote single-command subshell", `ssh server.example.com '(ls)'`, true},
+		{"remote function declaration", `ssh server.example.com 'f() { ls; }; f'`, true},
+		{"remote background job", `ssh server.example.com 'ls &'`, true},
 		{"remote unparseable syntax fails closed", `ssh server.example.com 'ls && ('`, true},
 		{"remote wrapped command", `ssh server.example.com 'env ls'`, true},
 		{"wrapped ssh to denied host", `env ssh other.domain.com ls`, true},
@@ -1087,6 +1129,39 @@ func TestCheckSSHCommand_SubstitutionsWrappersAndFailClosed(t *testing.T) {
 	for _, tt := range allowlistTests {
 		t.Run("allowlist/"+tt.desc, func(t *testing.T) {
 			err := CheckSSHCommand(tt.command, allowlistCfg)
+			if tt.shouldBlock && err == nil {
+				t.Errorf("expected SSH command %q to be blocked", tt.command)
+			}
+			if !tt.shouldBlock && err != nil {
+				t.Errorf("expected SSH command %q to be allowed, got: %v", tt.command, err)
+			}
+		})
+	}
+
+	// Verify nested parse metadata (ParseError, HasNonSimple) propagates through
+	// allowed launchers like sh in SSH allowlist mode.
+	allowlistWithShCfg := &config.Config{
+		SSH: config.SSHConfig{
+			AllowedHosts:    []string{"*.example.com"},
+			AllowedCommands: []string{"sh", "ls"},
+		},
+		Command: config.CommandConfig{
+			UseDefaults: boolPtr(false),
+		},
+	}
+	nestedShTests := []struct {
+		desc        string
+		command     string
+		shouldBlock bool
+	}{
+		{"nested non-simple export", `ssh server.example.com "sh -c 'export FOO=1'"`, true},
+		{"nested compound if clause", `ssh server.example.com "sh -c 'if true; then ls; fi'"`, true},
+		{"nested unparseable script", `ssh server.example.com "sh -c 'ls && ('"`, true},
+		{"nested allowed simple command", `ssh server.example.com "sh -c 'ls'"`, false},
+	}
+	for _, tt := range nestedShTests {
+		t.Run("allowlist-nested-sh/"+tt.desc, func(t *testing.T) {
+			err := CheckSSHCommand(tt.command, allowlistWithShCfg)
 			if tt.shouldBlock && err == nil {
 				t.Errorf("expected SSH command %q to be blocked", tt.command)
 			}
@@ -1115,6 +1190,7 @@ func TestCheckSSHCommand_SubstitutionsWrappersAndFailClosed(t *testing.T) {
 		{"remote env wrapper", `ssh server.example.com 'env rm -rf /'`, true},
 		{"remote substitution", `ssh server.example.com '$(rm -rf /)'`, true},
 		{"remote newline chain", "ssh server.example.com 'ls\nrm -rf /'", true},
+		{"remote excessive wrapper depth fails closed", `ssh server.example.com '` + strings.Repeat("env ", 30) + `rm -rf /'`, true},
 		{"safe remote command", `ssh server.example.com 'ls -la'`, false},
 	}
 

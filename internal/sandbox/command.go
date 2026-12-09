@@ -38,7 +38,24 @@ func CheckCommand(command string, cfg *config.Config) error {
 		}
 	}
 
+	if parsed.DepthExceeded && hasActiveCommandPolicy(cfg) {
+		return &CommandBlockedError{
+			Command:       command,
+			BlockedPrefix: "max command expansion depth exceeded",
+		}
+	}
+
 	return nil
+}
+
+func hasActiveCommandPolicy(cfg *config.Config) bool {
+	if cfg == nil {
+		return true
+	}
+	return len(cfg.Command.Deny) > 0 ||
+		cfg.Command.UseDefaultDeniedCommands() ||
+		len(cfg.SSH.AllowedHosts) > 0 ||
+		len(cfg.SSH.DeniedHosts) > 0
 }
 
 // checkSingleCommandTokens checks a single tokenized command against the policy.
@@ -293,6 +310,12 @@ func CheckSSHCommand(command string, cfg *config.Config) error {
 		}
 	}
 
+	if parsed.DepthExceeded {
+		return &SSHBlockedError{
+			Reason: "command exceeded maximum wrapper/shell expansion depth",
+		}
+	}
+
 	return nil
 }
 
@@ -347,8 +370,16 @@ func checkSSHCommandTokens(tokens []string, cfg *config.Config) error {
 func checkSSHRemoteCommand(host, remoteCmd string, cfg *config.Config) error {
 	parsed := extractShellCommands(remoteCmd)
 
+	if parsed.DepthExceeded {
+		return &SSHBlockedError{
+			Host:          host,
+			RemoteCommand: remoteCmd,
+			Reason:        "remote command exceeded maximum wrapper/shell expansion depth",
+		}
+	}
+
 	// In allowlist mode, fail closed on unparseable or non-simple shell syntax
-	// (such as bare assignments or control-flow declarations) and on commands
+	// (such as bare assignments or compound control-flow clauses) and on commands
 	// with leading variable assignments.
 	if !cfg.SSH.AllowAllCommands {
 		if parsed.ParseError != nil {

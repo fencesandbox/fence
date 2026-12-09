@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -218,16 +219,48 @@ func isPureCDCommand(command string) bool {
 }
 
 func isAlreadyFencedCommand(command, fenceExePath string) bool {
-	cleanFenceExePath := filepath.Clean(fenceExePath)
-	return sandbox.ContainsCommandInvocation(command, func(execToken string) bool {
-		if execToken == "fence" || execToken == fenceExePath {
+	cleanFenceExePath := ""
+	resolvedFenceExePath := ""
+	if fenceExePath != "" {
+		cleanFenceExePath = filepath.Clean(fenceExePath)
+		if resolved, err := filepath.EvalSymlinks(cleanFenceExePath); err == nil {
+			resolvedFenceExePath = filepath.Clean(resolved)
+		}
+	}
+
+	resolvedPathFence := ""
+	if pathFence, err := exec.LookPath("fence"); err == nil {
+		if resolved, err := filepath.EvalSymlinks(pathFence); err == nil {
+			resolvedPathFence = filepath.Clean(resolved)
+		} else {
+			resolvedPathFence = filepath.Clean(pathFence)
+		}
+	}
+
+	matched, truncated := sandbox.ContainsCommandInvocation(command, func(execToken string) bool {
+		if execToken == "fence" || (fenceExePath != "" && execToken == fenceExePath) {
 			return true
 		}
-		if cleanFenceExePath != "" && filepath.Clean(execToken) == cleanFenceExePath {
+		if !strings.ContainsRune(execToken, filepath.Separator) {
+			return false
+		}
+		cleanExec := filepath.Clean(execToken)
+		if cleanFenceExePath != "" && cleanExec == cleanFenceExePath {
 			return true
 		}
-		return filepath.Base(execToken) == "fence"
+		resolvedExec := cleanExec
+		if resolved, err := filepath.EvalSymlinks(cleanExec); err == nil {
+			resolvedExec = filepath.Clean(resolved)
+		}
+		if resolvedFenceExePath != "" && resolvedExec == resolvedFenceExePath {
+			return true
+		}
+		if resolvedPathFence != "" && resolvedExec == resolvedPathFence {
+			return true
+		}
+		return false
 	})
+	return matched || truncated
 }
 
 func denyUntrustedFenceCommand(decision toolcall.Decision, fenceExePath string) toolcall.Decision {

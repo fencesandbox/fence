@@ -22,9 +22,19 @@ type extractedCommand struct {
 }
 
 type parsedShellCommands struct {
-	Commands     []extractedCommand
-	ParseError   error
-	HasNonSimple bool
+	Commands      []extractedCommand
+	ParseError    error
+	HasNonSimple  bool
+	DepthExceeded bool
+}
+
+func mergeParsedShellCommands(dst *parsedShellCommands, src parsedShellCommands) {
+	dst.Commands = append(dst.Commands, src.Commands...)
+	if dst.ParseError == nil && src.ParseError != nil {
+		dst.ParseError = src.ParseError
+	}
+	dst.HasNonSimple = dst.HasNonSimple || src.HasNonSimple
+	dst.DepthExceeded = dst.DepthExceeded || src.DepthExceeded
 }
 
 type wrapperOptionSpec struct {
@@ -169,7 +179,7 @@ var commandWrapperSpecs = map[string]wrapperOptionSpec{
 	},
 	"sudo": {
 		shortValueOpts: "CDghpRrtTUu",
-		shortBoolOpts:  "AbEHikKnPSs",
+		shortBoolOpts:  "ABbEHikKnNPSs",
 		longValueOpts: map[string]bool{
 			"--chdir":           true,
 			"--close-from":      true,
@@ -190,6 +200,7 @@ var commandWrapperSpecs = map[string]wrapperOptionSpec{
 			"--background":       true,
 			"--bell":             true,
 			"--login":            true,
+			"--no-update":        true,
 			"--non-interactive":  true,
 			"--preserve-groups":  true,
 			"--remove-timestamp": true,
@@ -198,8 +209,9 @@ var commandWrapperSpecs = map[string]wrapperOptionSpec{
 			"--shell":            true,
 			"--stdin":            true,
 		},
-		abortShortOpts: "lvV",
+		abortShortOpts: "elvV",
 		abortLongOpts: map[string]bool{
+			"--edit":     true,
 			"--list":     true,
 			"--validate": true,
 			"--version":  true,
@@ -314,18 +326,20 @@ func IsPureCDCommand(command string) bool {
 // ContainsCommandInvocation reports whether command invokes any executable
 // (directly, via chains/subshells/substitutions, or through unwrapped
 // command launchers) whose first argv token satisfies match.
-func ContainsCommandInvocation(command string, match func(executable string) bool) bool {
+// truncated is true when nested wrapper or shell expansion hit the depth cap,
+// allowing security-sensitive callers to fail closed.
+func ContainsCommandInvocation(command string, match func(executable string) bool) (matched bool, truncated bool) {
 	if match == nil || strings.TrimSpace(command) == "" {
-		return false
+		return false, false
 	}
 
 	parsed := extractShellCommands(command)
 	for _, cmd := range parsed.Commands {
 		if len(cmd.Tokens) > 0 && match(cmd.Tokens[0]) {
-			return true
+			return true, parsed.DepthExceeded
 		}
 	}
-	return false
+	return false, parsed.DepthExceeded
 }
 
 func parseShellAST(command string) (*syntax.File, error) {
@@ -348,8 +362,11 @@ func extractShellCommands(command string) parsedShellCommands {
 
 func extractShellCommandsDepth(command string, depth int) parsedShellCommands {
 	command = strings.TrimSpace(command)
-	if command == "" || depth > maxCommandExpandDepth {
+	if command == "" {
 		return parsedShellCommands{}
+	}
+	if depth > maxCommandExpandDepth {
+		return parsedShellCommands{DepthExceeded: true}
 	}
 
 	file, err := parseShellAST(command)
@@ -360,6 +377,22 @@ func extractShellCommandsDepth(command string, depth int) parsedShellCommands {
 	var result parsedShellCommands
 	syntax.Walk(file, func(node syntax.Node) bool {
 		switch n := node.(type) {
+		case *syntax.Stmt:
+			if n.Background || n.Coprocess {
+				result.HasNonSimple = true
+			}
+			switch n.Cmd.(type) {
+			case nil:
+				if len(n.Redirs) > 0 {
+					result.HasNonSimple = true
+				}
+			case *syntax.CallExpr, *syntax.BinaryCmd:
+				// Allowed in simple command chains and pipelines.
+			default:
+				result.HasNonSimple = true
+			}
+			return true
+
 		case *syntax.CallExpr:
 			if len(n.Args) == 0 {
 				if len(n.Assigns) > 0 {
@@ -378,11 +411,7 @@ func extractShellCommandsDepth(command string, depth int) parsedShellCommands {
 				Raw:            formatCommandRaw(tokens),
 				HasAssignments: len(n.Assigns) > 0,
 			})
-			result.Commands = append(result.Commands, unwrapCommandArgv(tokens, depth)...)
-			return true
-
-		case *syntax.DeclClause, *syntax.LetClause, *syntax.ArithmCmd, *syntax.TestClause:
-			result.HasNonSimple = true
+			mergeParsedShellCommands(&result, unwrapCommandArgv(tokens, depth))
 			return true
 		}
 		return true
@@ -416,7 +445,7 @@ func fallbackExtractShellCommands(command string, parseErr error, depth int) par
 			Raw:            formatCommandRaw(tokens),
 			HasAssignments: hasAssigns,
 		})
-		result.Commands = append(result.Commands, unwrapCommandArgv(tokens, depth)...)
+		mergeParsedShellCommands(&result, unwrapCommandArgv(tokens, depth))
 	}
 	return result
 }
@@ -488,18 +517,21 @@ func fallbackSplitShellCommand(command string) []string {
 	return commands
 }
 
-func unwrapCommandArgv(argv []string, depth int) []extractedCommand {
-	if len(argv) == 0 || depth >= maxCommandExpandDepth {
-		return nil
+func unwrapCommandArgv(argv []string, depth int) parsedShellCommands {
+	if len(argv) == 0 {
+		return parsedShellCommands{}
 	}
 
 	cmdName := filepath.Base(argv[0])
 
 	if isShellName(cmdName) {
 		if innerScript, ok := extractShellDashCCommand(cmdName, argv[1:]); ok {
-			return extractShellCommandsDepth(innerScript, depth+1).Commands
+			if depth >= maxCommandExpandDepth {
+				return parsedShellCommands{DepthExceeded: true}
+			}
+			return extractShellCommandsDepth(innerScript, depth+1)
 		}
-		return nil
+		return parsedShellCommands{}
 	}
 
 	if cmdName == "eval" {
@@ -508,37 +540,49 @@ func unwrapCommandArgv(argv []string, depth int) []extractedCommand {
 			args = args[1:]
 		}
 		if len(args) == 0 {
-			return nil
+			return parsedShellCommands{}
 		}
-		return extractShellCommandsDepth(strings.Join(args, " "), depth+1).Commands
+		if depth >= maxCommandExpandDepth {
+			return parsedShellCommands{DepthExceeded: true}
+		}
+		return extractShellCommandsDepth(strings.Join(args, " "), depth+1)
 	}
 
 	var inner []string
 	var ok bool
+	var depthExceeded bool
 	switch cmdName {
 	case "env":
-		inner, ok = unwrapEnvArgv(argv[1:], 0)
+		inner, ok, depthExceeded = unwrapEnvArgv(argv[1:], 0)
 	case "nice":
 		inner, ok = unwrapNiceArgv(argv[1:])
 	default:
 		spec, exists := commandWrapperSpecs[cmdName]
 		if !exists {
-			return nil
+			return parsedShellCommands{}
 		}
 		inner, ok = unwrapBySpec(argv[1:], spec)
 	}
 
+	if depthExceeded {
+		return parsedShellCommands{DepthExceeded: true}
+	}
 	if !ok || len(inner) == 0 {
-		return nil
+		return parsedShellCommands{}
+	}
+	if depth >= maxCommandExpandDepth {
+		return parsedShellCommands{DepthExceeded: true}
 	}
 
-	result := []extractedCommand{
-		{
-			Tokens: inner,
-			Raw:    formatCommandRaw(inner),
+	result := parsedShellCommands{
+		Commands: []extractedCommand{
+			{
+				Tokens: inner,
+				Raw:    formatCommandRaw(inner),
+			},
 		},
 	}
-	result = append(result, unwrapCommandArgv(inner, depth+1)...)
+	mergeParsedShellCommands(&result, unwrapCommandArgv(inner, depth+1))
 	return result
 }
 
@@ -631,7 +675,7 @@ func extractShellDashCCommand(shellName string, args []string) (string, bool) {
 	return args[i], true
 }
 
-func unwrapEnvArgv(args []string, splitDepth int) ([]string, bool) {
+func unwrapEnvArgv(args []string, splitDepth int) ([]string, bool, bool) {
 	i := 0
 	for i < len(args) {
 		arg := args[i]
@@ -650,8 +694,11 @@ func unwrapEnvArgv(args []string, splitDepth int) ([]string, bool) {
 		// Handle -S / --split-string by splitting its argument and splicing it
 		// before the remaining env arguments.
 		if arg == "-S" || arg == "--split-string" {
-			if i+1 >= len(args) || splitDepth >= maxEnvSplitDepth {
-				return nil, false
+			if i+1 >= len(args) {
+				return nil, false, false
+			}
+			if splitDepth >= maxEnvSplitDepth {
+				return nil, false, true
 			}
 			splitTokens := splitEnvString(args[i+1])
 			combined := make([]string, 0, len(splitTokens)+len(args)-(i+2))
@@ -661,7 +708,7 @@ func unwrapEnvArgv(args []string, splitDepth int) ([]string, bool) {
 		}
 		if strings.HasPrefix(arg, "--split-string=") {
 			if splitDepth >= maxEnvSplitDepth {
-				return nil, false
+				return nil, false, true
 			}
 			splitTokens := splitEnvString(strings.TrimPrefix(arg, "--split-string="))
 			combined := make([]string, 0, len(splitTokens)+len(args)-(i+1))
@@ -671,7 +718,7 @@ func unwrapEnvArgv(args []string, splitDepth int) ([]string, bool) {
 		}
 		if strings.HasPrefix(arg, "-S") && len(arg) > 2 {
 			if splitDepth >= maxEnvSplitDepth {
-				return nil, false
+				return nil, false, true
 			}
 			splitTokens := splitEnvString(arg[2:])
 			combined := make([]string, 0, len(splitTokens)+len(args)-(i+1))
@@ -683,7 +730,7 @@ func unwrapEnvArgv(args []string, splitDepth int) ([]string, bool) {
 		if strings.HasPrefix(arg, "--") {
 			next, ok := advanceLongOption(args, i, envWrapperSpec)
 			if !ok {
-				return nil, false
+				return nil, false, false
 			}
 			if next == i {
 				break
@@ -703,19 +750,19 @@ func unwrapEnvArgv(args []string, splitDepth int) ([]string, bool) {
 				}
 			}
 			if allPrefixValid {
-				if splitDepth >= maxEnvSplitDepth {
-					return nil, false
-				}
 				var payload string
 				restIdx := i + 1
 				if sIdx+1 < len(flags) {
 					payload = flags[sIdx+1:]
 				} else {
 					if i+1 >= len(args) {
-						return nil, false
+						return nil, false, false
 					}
 					payload = args[i+1]
 					restIdx = i + 2
+				}
+				if splitDepth >= maxEnvSplitDepth {
+					return nil, false, true
 				}
 				splitTokens := splitEnvString(payload)
 				combined := make([]string, 0, len(splitTokens)+len(args)-restIdx)
@@ -727,7 +774,7 @@ func unwrapEnvArgv(args []string, splitDepth int) ([]string, bool) {
 
 		next, ok := advanceShortOption(args, i, envWrapperSpec)
 		if !ok {
-			return nil, false
+			return nil, false, false
 		}
 		if next == i {
 			break
@@ -739,9 +786,9 @@ func unwrapEnvArgv(args []string, splitDepth int) ([]string, bool) {
 		i++
 	}
 	if i >= len(args) {
-		return nil, false
+		return nil, false, false
 	}
-	return args[i:], true
+	return args[i:], true, false
 }
 
 func splitEnvString(s string) []string {
