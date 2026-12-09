@@ -157,7 +157,7 @@ func TestIsAlreadyFencedCommand_LiteralLaunchers(t *testing.T) {
 func TestIsAlreadyFencedCommand_SymlinkToConfiguredFence(t *testing.T) {
 	dir := t.TempDir()
 	realBin := filepath.Join(dir, "fence-real")
-	if err := os.WriteFile(realBin, []byte("#!/bin/sh\n"), 0o700); err != nil {
+	if err := os.WriteFile(realBin, []byte("#!/bin/sh\n"), 0o600); err != nil {
 		t.Fatalf("write fake binary: %v", err)
 	}
 	symlinkBin := filepath.Join(dir, "fence-link")
