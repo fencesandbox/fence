@@ -418,12 +418,17 @@ To disable defaults: `"useDefaults": false`
 
 ### Command Detection
 
-Fence detects blocked commands in:
+Preflight command parsing uses a POSIX/Bash shell AST parser and detects blocked commands in:
 
 - Direct commands: `git push origin main`
-- Command chains: `ls && git push` or `ls; git push`
-- Pipelines: `echo test | git push`
-- Shell invocations: `bash -c "git push"` or `sh -lc "ls && git push"`
+- Command chains, pipelines, and multiline scripts: `ls && git push`, `ls; git push`, `echo test | git push`, `ls & git push`, newline-separated commands
+- Subshells, command groups, and control flow: `(cd repo && git push)`, `{ git push; }`, `if ...; then git push; fi`
+- Command and process substitutions: `$(git push)`, `` `git push` ``, `echo "$(git push)"`, `<(git push)`
+- Leading environment assignments and redirections: `GIT_TERMINAL_PROMPT=0 git push`, `</dev/null git push`
+- Nested shell invocations and `eval`: `bash -c "git push"`, `sh -lc "ls && git push"`, `eval "git push"`
+- Common command wrappers: `env`, `command`, `builtin`, `exec`, `nohup`, `nice`, `timeout`, `stdbuf`, `setsid`, `time`, `ionice`, `chrt`, `taskset`, `sudo`, `doas`, `xargs`, `sshpass`
+
+Preflight detection is static analysis: it cannot resolve dynamic indirection (such as `c=git; $c push`), arbitrary scripting interpreters (`python3 -c '...'`), or binaries outside the unwrapped launcher list. For runtime child-process enforcement of multi-token rules on Linux, enable `command.runtimeExecPolicy: "argv"`.
 
 Fence also enforces a runtime child-process exec policy that applies to commands launched by descendants of the wrapped process (for example, an agent like `claude`, `codex`, or `opencode`). What gets enforced at runtime depends on platform and `runtimeExecPolicy` — see [Enforcement Across Child Processes](#enforcement-across-child-processes) below for the full matrix and the implications for macOS users.
 

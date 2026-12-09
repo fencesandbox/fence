@@ -63,10 +63,10 @@ This prevents a library injection attack where a sandboxed process writes a mali
 
 Fence enforces command policy in two layers:
 
-- Preflight command parsing supports intent-style rules (for example, `git push`).
-- Runtime child-process enforcement is `execve` path-based, so it reliably blocks executable-level denies (for example, `python3`) even when launched by allowed wrappers/agents.
+- Preflight command parsing uses a POSIX/Bash AST parser with recursive unwrapping of common launchers (`env`, `timeout`, `nohup`, `nice`, `stdbuf`, `command`, `bash -c`, etc.) to enforce intent-style rules (for example, `git push`) across chains, subshells, and command substitutions. Because preflight is static, it cannot resolve dynamic indirection (`$cmd`) or arbitrary interpreter payloads (`python3 -c ...`).
+- Runtime child-process enforcement defaults to `execve` path-based blocking (`runtimeExecPolicy: "path"`), which reliably blocks executable-level denies (for example, `python3`) even when launched by allowed wrappers or agents. On Linux, `runtimeExecPolicy: "argv"` extends runtime enforcement to inspect child-process `argv` via seccomp user notification.
 
-Because runtime checks are path-based, multi-token intent rules are not fully enforceable at runtime without overblocking broader executable usage. See `/configuration#command-detection` for exact behavior and limitations.
+See `/configuration#command-detection` for exact behavior and limitations.
 
 ## Visibility / auditing
 

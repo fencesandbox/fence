@@ -1,6 +1,11 @@
 package main
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
 func TestIsPureCDCommand(t *testing.T) {
 	testCases := []struct {
@@ -42,6 +47,21 @@ func TestIsPureCDCommand(t *testing.T) {
 			name:    "arithmetic expansion",
 			command: "cd $((1 + 1))",
 			want:    true,
+		},
+		{
+			name:    "command substitution inside arithmetic expansion",
+			command: "cd $(( $(id) + 1 ))",
+			want:    false,
+		},
+		{
+			name:    "background cd",
+			command: "cd /tmp &",
+			want:    false,
+		},
+		{
+			name:    "process substitution",
+			command: "cd <(pwd)",
+			want:    false,
 		},
 	}
 
@@ -96,6 +116,7 @@ func TestIsTrustedFencedCommand(t *testing.T) {
 }
 
 func TestIsAlreadyFencedCommand_LiteralLaunchers(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
 	fenceExePath := "/usr/local/bin/fence"
 	testCases := []struct {
 		name    string
@@ -115,13 +136,48 @@ func TestIsAlreadyFencedCommand_LiteralLaunchers(t *testing.T) {
 		{name: "command builtin path search", command: "command -p fence -c id", want: true},
 		{name: "command lookup", command: "command -v fence", want: false},
 		{name: "argument only", command: "echo fence", want: false},
+		{name: "timeout wrapper", command: "timeout 5 fence --settings weaker.json -c id", want: true},
+		{name: "nohup wrapper", command: "nohup fence -c id", want: true},
+		{name: "command substitution", command: "$(fence --settings weaker.json -c id)", want: true},
+		{name: "leading env assignment", command: "FENCE_SANDBOX=0 fence -c id", want: true},
+		{name: "chained fence invocation", command: "echo ok && fence --settings weaker.json -c id", want: true},
+		{name: "unrelated path ending in fence", command: "/tmp/fence -c id", want: false},
+		{name: "relative unrelated fence binary", command: "./fence --version", want: false},
+		{name: "excessive wrapper depth fails closed", command: strings.Repeat("env ", 30) + "id", want: true},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := isAlreadyFencedCommand(tc.command, fenceExePath); got != tc.want {
+			if got := isAlreadyFencedCommand(tc.command, "", fenceExePath); got != tc.want {
 				t.Fatalf("isAlreadyFencedCommand() = %v, want %v for %q", got, tc.want, tc.command)
 			}
 		})
+	}
+}
+
+func TestIsAlreadyFencedCommand_SymlinkAndRelativeCWD(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	dir := t.TempDir()
+	realBin := filepath.Join(dir, "fence-real")
+	if err := os.WriteFile(realBin, []byte("#!/bin/sh\n"), 0o600); err != nil {
+		t.Fatalf("write fake binary: %v", err)
+	}
+	symlinkBin := filepath.Join(dir, "fence-link")
+	if err := os.Symlink(realBin, symlinkBin); err != nil {
+		t.Fatalf("symlink fake binary: %v", err)
+	}
+
+	if !isAlreadyFencedCommand(symlinkBin+" -c id", "", realBin) {
+		t.Fatalf("expected symlink %q -> %q to be detected as Fence", symlinkBin, realBin)
+	}
+	if !isAlreadyFencedCommand("./fence-real -c id", dir, realBin) {
+		t.Fatalf("expected relative path ./fence-real resolved against cwd %q to match %q", dir, realBin)
+	}
+	if !isAlreadyFencedCommand("./fence-link -c id", dir, realBin) {
+		t.Fatalf("expected relative symlink ./fence-link resolved against cwd %q to match %q", dir, realBin)
+	}
+	otherDir := t.TempDir()
+	if isAlreadyFencedCommand("./fence-real -c id", otherDir, realBin) {
+		t.Fatalf("expected relative path ./fence-real in unrelated cwd %q not to match %q", otherDir, realBin)
 	}
 }

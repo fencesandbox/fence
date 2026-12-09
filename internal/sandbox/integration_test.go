@@ -461,9 +461,14 @@ func TestIntegration_RuntimeExecDenyBlocksChildProcess(t *testing.T) {
 		t.Skipf("skipping: runtime executable deny does not block python3 on this system (resolved=%v denied=%v)", resolvedPythonPaths, runtimeDeniedPaths)
 	}
 
-	// "env python3 ..." should pass preflight command parsing (top-level command is env),
-	// but runtime exec deny should block the child python3 exec.
-	result := runUnderSandbox(t, cfg, "env python3 --version", workspace)
+	// Launch python3 from a helper script so preflight sees only "sh ./spawn-python.sh"
+	// and runtime exec deny must block the child python3 exec at the OS boundary.
+	scriptPath := filepath.Join(workspace, "spawn-python.sh")
+	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\nexec python3 --version\n"), 0o600); err != nil {
+		t.Fatalf("failed to write test script: %v", err)
+	}
+
+	result := runUnderSandbox(t, cfg, "sh ./spawn-python.sh", workspace)
 	if result.Succeeded() {
 		t.Skipf("skipping: runtime executable deny not effective for python3 in this environment (resolved=%v denied=%v)", resolvedPythonPaths, runtimeDeniedPaths)
 	}

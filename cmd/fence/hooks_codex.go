@@ -140,7 +140,7 @@ func buildCodexIntentOnlyResponse(command, cwd, fenceExePath string, wrapArgs []
 	if !blocked && (isPureCDCommand(trimmed) || isTrustedFencedCommand(trimmed, fenceExePath, wrapArgs)) {
 		return nil, false, nil
 	}
-	if !blocked && !isAlreadyFencedCommand(trimmed, fenceExePath) {
+	if !blocked && !isAlreadyFencedCommand(trimmed, cwd, fenceExePath) {
 		return nil, false, nil
 	}
 

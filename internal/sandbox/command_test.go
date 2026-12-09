@@ -1,6 +1,8 @@
 package sandbox
 
 import (
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/fencesandbox/fence/internal/config"
@@ -383,23 +385,19 @@ func TestParseShellCommand(t *testing.T) {
 		{"ls | grep foo", []string{"ls", "grep foo"}},
 		{"ls && pwd || echo fail; date", []string{"ls", "pwd", "echo fail", "date"}},
 
-		// Quotes should be preserved
-		{`echo "hello && world"`, []string{`echo "hello && world"`}},
-		{`echo 'a; b'`, []string{`echo 'a; b'`}},
+		// Quoted arguments keep delimiters inside a single command
+		{`echo "hello && world"`, []string{`echo hello && world`}},
+		{`echo 'a; b'`, []string{`echo a; b`}},
 
-		// Parentheses (subshells) - preserved as single unit
-		{"(ls && pwd)", []string{"(ls && pwd)"}},
+		// Parentheses (subshells) are unwrapped into their constituent commands
+		{"(ls && pwd)", []string{"ls", "pwd"}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.input, func(t *testing.T) {
-			// parseShellCommand also expands shell invocations, so we just check basics
 			result := parseShellCommand(tt.input)
-
-			// For non-shell-invocation cases, result should match expected
-			// (shell invocations will add extra entries)
-			if len(result) < len(tt.expected) {
-				t.Errorf("expected at least %d commands, got %d: %v", len(tt.expected), len(result), result)
+			if !slices.Equal(result, tt.expected) {
+				t.Fatalf("parseShellCommand(%q) = %#v, want %#v", tt.input, result, tt.expected)
 			}
 		})
 	}
@@ -846,6 +844,359 @@ func TestCheckSSHCommand_CommandChainingDenylist(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.desc, func(t *testing.T) {
 			err := CheckSSHCommand(tt.command, cfg)
+			if tt.shouldBlock && err == nil {
+				t.Errorf("expected SSH command %q to be blocked", tt.command)
+			}
+			if !tt.shouldBlock && err != nil {
+				t.Errorf("expected SSH command %q to be allowed, got: %v", tt.command, err)
+			}
+		})
+	}
+}
+
+func TestCheckCommand_CommandSubstitutionsAndShellSyntax(t *testing.T) {
+	cfg := &config.Config{
+		Command: config.CommandConfig{
+			Deny:        []string{"git push", "npm publish"},
+			UseDefaults: boolPtr(false),
+		},
+	}
+
+	tests := []struct {
+		desc        string
+		command     string
+		shouldBlock bool
+	}{
+		// Command substitutions
+		{"command substitution $(...)", "$(git push origin main)", true},
+		{"backtick substitution", "`git push origin main`", true},
+		{"command substitution inside double quotes", `echo "$(git push origin main)"`, true},
+		{"backtick inside double quotes", "echo \"`git push origin main`\"", true},
+		{"nested command substitution", "echo $(echo $(git push origin main))", true},
+		{"substitution in bare assignment", "x=$(git push origin main)", true},
+		{"substitution in command prefix assignment", "x=$(git push origin main) echo ok", true},
+		{"substitution in export declaration", "export X=$(git push origin main)", true},
+		{"substitution in parameter expansion default", `echo "${FOO:-$(git push origin main)}"`, true},
+		{"substitution in test clause", "[[ $(git push origin main) == ok ]]", true},
+		{"substitution in unquoted heredoc", "cat <<EOF\n$(git push origin main)\nEOF", true},
+
+		// Process substitutions
+		{"process substitution input", "cat <(git push origin main)", true},
+		{"process substitution output", "echo hi >(git push origin main)", true},
+
+		// Subshells, groups, multiline, background, pipe stderr
+		{"subshell", "(git push origin main)", true},
+		{"subshell chain", "(cd repo && git push origin main)", true},
+		{"brace group", "{ git push origin main; }", true},
+		{"multiline newline separator", "ls\ngit push origin main", true},
+		{"background operator", "ls & git push origin main", true},
+		{"pipe stderr |&", "echo hi |& git push origin main", true},
+
+		// Leading env assignments and redirections
+		{"leading env assignment", "FOO=1 GIT_TERMINAL_PROMPT=0 git push origin main", true},
+		{"leading input redirection", "</dev/null git push origin main", true},
+		{"leading stderr redirection", "2>/dev/null git push origin main", true},
+
+		// Control flow, negation, time, function bodies
+		{"if then", "if true; then git push origin main; fi", true},
+		{"for loop", "for x in a; do git push origin main; done", true},
+		{"while loop", "while false; do git push origin main; done", true},
+		{"case clause", "case x in x) git push origin main;; esac", true},
+		{"function declaration", "f() { git push origin main; }; f", true},
+		{"negated command", "! git push origin main", true},
+		{"time keyword", "time git push origin main", true},
+
+		// Escapes and quote concatenation
+		{"leading backslash", `\git push origin main`, true},
+		{"inline backslash", `g\it push origin main`, true},
+		{"quote concatenation", `'g''it' "pu"sh origin main`, true},
+		{"ansi-c hex escape", `$'\x67it' push origin main`, true},
+
+		// False-positive safety (must be allowed)
+		{"single-quoted $(...)", `echo '$(git push origin main)'`, false},
+		{"single-quoted backticks", "echo '`git push origin main`'", false},
+		{"double-quoted plain arg", `echo "git push origin main"`, false},
+		{"comment containing denied command", "git status # git push origin main", false},
+		{"quoted heredoc with $(...)", "cat <<'EOF'\n$(git push origin main)\nEOF", false},
+		{"arithmetic expansion", "echo $((1 + 2))", false},
+		{"command -v lookup", "command -v git", false},
+		{"command -V lookup", "command -V git", false},
+		{"command -pv lookup", "command -pv git", false},
+		{"ionice targeting existing pid", "ionice -c 3 -p 1234", false},
+		{"sudo list permission check", "sudo -l git push", false},
+		{"safe command", "FOO=1 git status", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.desc, func(t *testing.T) {
+			err := CheckCommand(tt.command, cfg)
+			if tt.shouldBlock && err == nil {
+				t.Errorf("expected command %q to be blocked", tt.command)
+			}
+			if !tt.shouldBlock && err != nil {
+				t.Errorf("expected command %q to be allowed, got error: %v", tt.command, err)
+			}
+		})
+	}
+}
+
+func TestCheckCommand_CommandWrappers(t *testing.T) {
+	cfg := &config.Config{
+		Command: config.CommandConfig{
+			Deny:        []string{"git push", "npm publish"},
+			Allow:       []string{"git push origin docs"},
+			UseDefaults: boolPtr(false),
+		},
+	}
+
+	tests := []struct {
+		desc        string
+		command     string
+		shouldBlock bool
+	}{
+		// env
+		{"env basic", "env git push origin main", true},
+		{"env full path", "/usr/bin/env git push origin main", true},
+		{"env with flags and assignments", "env -i FOO=1 BAR=2 git push origin main", true},
+		{"env with unset and chdir", "env -u HOME --chdir=/tmp git push origin main", true},
+		{"env with -- and assignment", "env -- FOO=1 git push origin main", true},
+		{"env -S split string", "env -S 'FOO=1 git push origin main'", true},
+		{"env --split-string=", "env --split-string='git push origin main'", true},
+		{"env bundled -iS", "env -iS 'git push origin main'", true},
+		{"env with allowlisted inner command", "env git push origin docs", false},
+
+		// nohup / setsid / command / builtin / exec / time
+		{"nohup", "nohup git push origin main", true},
+		{"nohup --", "nohup -- git push origin main", true},
+		{"setsid -f", "setsid -f git push origin main", true},
+		{"command", "command git push origin main", true},
+		{"command -p --", "command -p -- git push origin main", true},
+		{"builtin eval", `builtin eval "git push origin main"`, true},
+		{"exec", "exec git push origin main", true},
+		{"exec -a", "exec -a fake git push origin main", true},
+		{"external /usr/bin/time", "/usr/bin/time -p git push origin main", true},
+
+		// nice / timeout / stdbuf
+		{"nice", "nice git push origin main", true},
+		{"nice -n 10", "nice -n 10 git push origin main", true},
+		{"nice -n10", "nice -n10 git push origin main", true},
+		{"nice --adjustment=", "nice --adjustment=5 git push origin main", true},
+		{"nice legacy -10", "nice -10 git push origin main", true},
+		{"nice legacy +10", "nice +10 git push origin main", true},
+		{"nice legacy --10", "nice --10 git push origin main", true},
+		{"timeout", "timeout 10 git push origin main", true},
+		{"timeout with flags", "timeout -k 5 -sTERM --foreground 10s git push origin main", true},
+		{"timeout --", "timeout -- 10s git push origin main", true},
+		{"timeout with allowlisted inner command", "timeout 10 git push origin docs", false},
+		{"stdbuf -oL", "stdbuf -oL git push origin main", true},
+		{"stdbuf multiple flags", "stdbuf -i0 -o L --error=0 git push origin main", true},
+
+		// ionice / chrt / taskset / sudo / doas / xargs
+		{"ionice", "ionice -c 3 git push origin main", true},
+		{"chrt", "chrt -f 10 git push origin main", true},
+		{"taskset", "taskset -c 0 git push origin main", true},
+		{"sudo with flags and env", "sudo -u root -E FOO=1 git push origin main", true},
+		{"sudo with -B and -N flags", "sudo -B -N git push origin main", true},
+		{"sudo -e edit does not execute command", "sudo -e git push", false},
+		{"sudo --edit does not execute command", "sudo --edit git push", false},
+		{"doas", "doas -u root git push origin main", true},
+		{"xargs basic", "echo main | xargs git push origin", true},
+		{"xargs flags", "echo main | xargs -0 -n 1 -I{} git push origin {}", true},
+		{"xargs optional -i", "echo main | xargs -i git push origin {}", true},
+
+		// eval and nested shell edge cases
+		{"eval string", `eval "git push origin main"`, true},
+		{"eval --", `eval -- git push origin main`, true},
+		{"bash --rcfile before -c", `bash --rcfile /dev/null -c 'git push origin main'`, true},
+		{"bash -c --", `bash -c -- 'git push origin main'`, true},
+		{"bash -c -l", `bash -c -l 'git push origin main'`, true},
+		{"bash -o pipefail -c", `bash -o pipefail -c 'git push origin main'`, true},
+		{"fish --command=", `fish --command='git push origin main'`, true},
+
+		// Deeply chained wrappers
+		{"chained wrappers", "env FOO=1 timeout 10 nice -n 5 stdbuf -oL nohup command -p git push origin main", true},
+		{"wrappers around nested shells and subst", `env bash -c "nohup timeout 5 sh -c '\$(git push origin main)'"`, true},
+		{"safe wrapped command", "env FOO=1 timeout 10 nice -n 5 git status", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.desc, func(t *testing.T) {
+			err := CheckCommand(tt.command, cfg)
+			if tt.shouldBlock && err == nil {
+				t.Errorf("expected command %q to be blocked", tt.command)
+			}
+			if !tt.shouldBlock && err != nil {
+				t.Errorf("expected command %q to be allowed, got error: %v", tt.command, err)
+			}
+		})
+	}
+}
+
+func TestCheckCommand_WrapperItselfDeniedAndDepthCap(t *testing.T) {
+	cfg := &config.Config{
+		Command: config.CommandConfig{
+			Deny:        []string{"env"},
+			UseDefaults: boolPtr(false),
+		},
+	}
+
+	if err := CheckCommand("env ls", cfg); err == nil {
+		t.Fatal("expected env ls to be blocked when env itself is denied")
+	}
+
+	// Excessive wrapper nesting must fail closed when command policy is active,
+	// so deep chains cannot hide denied commands beyond the depth cap.
+	denyGitPushCfg := &config.Config{
+		Command: config.CommandConfig{
+			Deny:        []string{"git push"},
+			UseDefaults: boolPtr(false),
+		},
+	}
+	deepDenied := strings.Repeat("env ", 30) + "git push origin main"
+	if err := CheckCommand(deepDenied, denyGitPushCfg); err == nil {
+		t.Fatal("expected deeply nested env chain hiding git push to fail closed")
+	}
+	deepAllowedName := strings.Repeat("env ", 30) + "git status"
+	if err := CheckCommand(deepAllowedName, denyGitPushCfg); err == nil {
+		t.Fatal("expected deeply nested env chain exceeding depth cap to fail closed")
+	}
+
+	// Deep env -S splitting exceeding maxEnvSplitDepth must also fail closed.
+	nestedEnvSplit := "git push origin main"
+	for range maxEnvSplitDepth + 2 {
+		nestedEnvSplit = "-S '" + strings.ReplaceAll(nestedEnvSplit, "'", `'\''`) + "'"
+	}
+	if err := CheckCommand("env "+nestedEnvSplit, denyGitPushCfg); err == nil {
+		t.Fatal("expected deeply nested env -S chain exceeding split depth to fail closed")
+	}
+
+	// A wrapper chain right at maxCommandExpandDepth terminating in a non-wrapper
+	// allowed command must still succeed without false-positive truncation.
+	exactDepth := strings.Repeat("env ", maxCommandExpandDepth) + "git status"
+	if err := CheckCommand(exactDepth, denyGitPushCfg); err != nil {
+		t.Fatalf("expected wrapper chain at exact depth cap to succeed, got: %v", err)
+	}
+
+	// When no command policy is active at all, deep wrapper chains terminate cleanly.
+	noPolicyCfg := &config.Config{
+		Command: config.CommandConfig{
+			UseDefaults: boolPtr(false),
+		},
+	}
+	if err := CheckCommand(deepAllowedName, noPolicyCfg); err != nil {
+		t.Fatalf("expected deep wrapper chain with no active policy to succeed, got: %v", err)
+	}
+}
+
+func TestCheckSSHCommand_SubstitutionsWrappersAndFailClosed(t *testing.T) {
+	allowlistCfg := &config.Config{
+		SSH: config.SSHConfig{
+			AllowedHosts:    []string{"*.example.com"},
+			AllowedCommands: []string{"ls", "cat"},
+		},
+		Command: config.CommandConfig{
+			UseDefaults: boolPtr(false),
+		},
+	}
+
+	allowlistTests := []struct {
+		desc        string
+		command     string
+		shouldBlock bool
+	}{
+		{"remote command substitution $(...)", `ssh server.example.com "ls \$(rm -rf /)"`, true},
+		{"remote command substitution literal", `ssh server.example.com 'ls $(rm -rf /)'`, true},
+		{"remote backtick substitution", "ssh server.example.com 'ls `rm -rf /`'", true},
+		{"remote newline injection", "ssh server.example.com 'ls\nrm -rf /'", true},
+		{"remote subshell", `ssh server.example.com '(ls && rm -rf /)'`, true},
+		{"remote leading env assignment", `ssh server.example.com 'PATH=/tmp ls'`, true},
+		{"remote export declaration", `ssh server.example.com 'export FOO=1'`, true},
+		{"remote if clause", `ssh server.example.com 'if true; then ls; fi'`, true},
+		{"remote for loop", `ssh server.example.com 'for x in a; do ls; done'`, true},
+		{"remote while loop", `ssh server.example.com 'while false; do ls; done'`, true},
+		{"remote brace block", `ssh server.example.com '{ ls; }'`, true},
+		{"remote single-command subshell", `ssh server.example.com '(ls)'`, true},
+		{"remote function declaration", `ssh server.example.com 'f() { ls; }; f'`, true},
+		{"remote background job", `ssh server.example.com 'ls &'`, true},
+		{"remote unparseable syntax fails closed", `ssh server.example.com 'ls && ('`, true},
+		{"remote wrapped command", `ssh server.example.com 'env ls'`, true},
+		{"wrapped ssh to denied host", `env ssh other.domain.com ls`, true},
+		{"substituted ssh to denied host", `$(ssh other.domain.com ls)`, true},
+		{"sshpass wrapped ssh to denied host", `sshpass -p pw ssh other.domain.com ls`, true},
+		{"allowed remote chain", `ssh server.example.com 'ls -la && cat /etc/hosts'`, false},
+	}
+
+	for _, tt := range allowlistTests {
+		t.Run("allowlist/"+tt.desc, func(t *testing.T) {
+			err := CheckSSHCommand(tt.command, allowlistCfg)
+			if tt.shouldBlock && err == nil {
+				t.Errorf("expected SSH command %q to be blocked", tt.command)
+			}
+			if !tt.shouldBlock && err != nil {
+				t.Errorf("expected SSH command %q to be allowed, got: %v", tt.command, err)
+			}
+		})
+	}
+
+	// Verify nested parse metadata (ParseError, HasNonSimple) propagates through
+	// allowed launchers like sh in SSH allowlist mode.
+	allowlistWithShCfg := &config.Config{
+		SSH: config.SSHConfig{
+			AllowedHosts:    []string{"*.example.com"},
+			AllowedCommands: []string{"sh", "ls"},
+		},
+		Command: config.CommandConfig{
+			UseDefaults: boolPtr(false),
+		},
+	}
+	nestedShTests := []struct {
+		desc        string
+		command     string
+		shouldBlock bool
+	}{
+		{"nested non-simple export", `ssh server.example.com "sh -c 'export FOO=1'"`, true},
+		{"nested compound if clause", `ssh server.example.com "sh -c 'if true; then ls; fi'"`, true},
+		{"nested unparseable script", `ssh server.example.com "sh -c 'ls && ('"`, true},
+		{"nested allowed simple command", `ssh server.example.com "sh -c 'ls'"`, false},
+	}
+	for _, tt := range nestedShTests {
+		t.Run("allowlist-nested-sh/"+tt.desc, func(t *testing.T) {
+			err := CheckSSHCommand(tt.command, allowlistWithShCfg)
+			if tt.shouldBlock && err == nil {
+				t.Errorf("expected SSH command %q to be blocked", tt.command)
+			}
+			if !tt.shouldBlock && err != nil {
+				t.Errorf("expected SSH command %q to be allowed, got: %v", tt.command, err)
+			}
+		})
+	}
+
+	denylistCfg := &config.Config{
+		SSH: config.SSHConfig{
+			AllowedHosts:     []string{"*.example.com"},
+			AllowAllCommands: true,
+			DeniedCommands:   []string{"rm -rf"},
+		},
+		Command: config.CommandConfig{
+			UseDefaults: boolPtr(false),
+		},
+	}
+
+	denylistTests := []struct {
+		desc        string
+		command     string
+		shouldBlock bool
+	}{
+		{"remote env wrapper", `ssh server.example.com 'env rm -rf /'`, true},
+		{"remote substitution", `ssh server.example.com '$(rm -rf /)'`, true},
+		{"remote newline chain", "ssh server.example.com 'ls\nrm -rf /'", true},
+		{"remote excessive wrapper depth fails closed", `ssh server.example.com '` + strings.Repeat("env ", 30) + `rm -rf /'`, true},
+		{"safe remote command", `ssh server.example.com 'ls -la'`, false},
+	}
+
+	for _, tt := range denylistTests {
+		t.Run("denylist/"+tt.desc, func(t *testing.T) {
+			err := CheckSSHCommand(tt.command, denylistCfg)
 			if tt.shouldBlock && err == nil {
 				t.Errorf("expected SSH command %q to be blocked", tt.command)
 			}
