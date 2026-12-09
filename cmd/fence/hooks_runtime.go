@@ -214,142 +214,20 @@ func parseHookFenceOptionsArgs(args []string) (hookFenceOptions, error) {
 }
 
 func isPureCDCommand(command string) bool {
-	if command != "cd" && !strings.HasPrefix(command, "cd ") && !strings.HasPrefix(command, "cd\t") {
-		return false
-	}
-	if containsCommandSubstitution(command) {
-		return false
-	}
-
-	for _, separator := range []string{"&&", "||", ";", "|", ">", "<", "\n", "\r"} {
-		if strings.Contains(command, separator) {
-			return false
-		}
-	}
-
-	return true
-}
-
-func containsCommandSubstitution(command string) bool {
-	var inSingleQuote bool
-	var inDoubleQuote bool
-	var escaped bool
-
-	runes := []rune(command)
-	for i := 0; i < len(runes); i++ {
-		c := runes[i]
-
-		if escaped {
-			escaped = false
-			continue
-		}
-		if c == '\\' && !inSingleQuote {
-			escaped = true
-			continue
-		}
-		if c == '\'' && !inDoubleQuote {
-			inSingleQuote = !inSingleQuote
-			continue
-		}
-		if c == '"' && !inSingleQuote {
-			inDoubleQuote = !inDoubleQuote
-			continue
-		}
-		if inSingleQuote {
-			continue
-		}
-		if c == '`' {
-			return true
-		}
-		if c == '$' && i+1 < len(runes) && runes[i+1] == '(' {
-			if i+2 < len(runes) && runes[i+2] == '(' {
-				continue
-			}
-			return true
-		}
-	}
-
-	return false
+	return sandbox.IsPureCDCommand(command)
 }
 
 func isAlreadyFencedCommand(command, fenceExePath string) bool {
-	quotedFenceExePath := sandbox.ShellQuote([]string{fenceExePath})
-	executables := []string{
-		"fence",
-		fenceExePath,
-		quotedFenceExePath,
-	}
-	for _, executable := range executables {
-		if hasShellWordPrefix(command, executable) {
+	cleanFenceExePath := filepath.Clean(fenceExePath)
+	return sandbox.ContainsCommandInvocation(command, func(execToken string) bool {
+		if execToken == "fence" || execToken == fenceExePath {
 			return true
 		}
-	}
-
-	args, ok := parseCanonicalShellArgs(strings.ReplaceAll(command, "\t", " "))
-	if !ok {
-		return false
-	}
-	args = stripLiteralFenceLaunchers(args)
-	return len(args) > 0 && (args[0] == "fence" || args[0] == fenceExePath)
-}
-
-func hasShellWordPrefix(command, word string) bool {
-	if command == word {
-		return true
-	}
-	if !strings.HasPrefix(command, word) || len(command) == len(word) {
-		return false
-	}
-	next := command[len(word)]
-	return next == ' ' || next == '\t'
-}
-
-// stripLiteralFenceLaunchers handles common direct shell spellings
-// without being a complete shell interpreter. Intent-only hooks remain
-// best-effort against dynamic or indirect command construction.
-func stripLiteralFenceLaunchers(args []string) []string {
-	for len(args) > 0 {
-		switch args[0] {
-		case "command":
-			args = args[1:]
-			for len(args) > 0 && (args[0] == "-p" || args[0] == "--") {
-				args = args[1:]
-			}
-		case "env":
-			args = args[1:]
-			for len(args) > 0 {
-				switch {
-				case args[0] == "--" || args[0] == "-i" || args[0] == "--ignore-environment":
-					args = args[1:]
-				case envOptionConsumesNextArg(args[0]):
-					if len(args) < 2 {
-						return nil
-					}
-					args = args[2:]
-				case isInlineEnvOption(args[0]):
-					args = args[1:]
-				case !strings.HasPrefix(args[0], "-") && strings.Contains(args[0], "="):
-					args = args[1:]
-				default:
-					return args
-				}
-			}
-		default:
-			return args
+		if cleanFenceExePath != "" && filepath.Clean(execToken) == cleanFenceExePath {
+			return true
 		}
-	}
-	return args
-}
-
-func envOptionConsumesNextArg(arg string) bool {
-	return arg == "-u" || arg == "--unset" || arg == "-C" || arg == "--chdir"
-}
-
-func isInlineEnvOption(arg string) bool {
-	return (strings.HasPrefix(arg, "-u") && len(arg) > len("-u")) ||
-		(strings.HasPrefix(arg, "-C") && len(arg) > len("-C")) ||
-		strings.HasPrefix(arg, "--unset=") ||
-		strings.HasPrefix(arg, "--chdir=")
+		return filepath.Base(execToken) == "fence"
+	})
 }
 
 func denyUntrustedFenceCommand(decision toolcall.Decision, fenceExePath string) toolcall.Decision {

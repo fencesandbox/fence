@@ -43,6 +43,21 @@ func TestIsPureCDCommand(t *testing.T) {
 			command: "cd $((1 + 1))",
 			want:    true,
 		},
+		{
+			name:    "command substitution inside arithmetic expansion",
+			command: "cd $(( $(id) + 1 ))",
+			want:    false,
+		},
+		{
+			name:    "background cd",
+			command: "cd /tmp &",
+			want:    false,
+		},
+		{
+			name:    "process substitution",
+			command: "cd <(pwd)",
+			want:    false,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -115,6 +130,11 @@ func TestIsAlreadyFencedCommand_LiteralLaunchers(t *testing.T) {
 		{name: "command builtin path search", command: "command -p fence -c id", want: true},
 		{name: "command lookup", command: "command -v fence", want: false},
 		{name: "argument only", command: "echo fence", want: false},
+		{name: "timeout wrapper", command: "timeout 5 fence --settings weaker.json -c id", want: true},
+		{name: "nohup wrapper", command: "nohup fence -c id", want: true},
+		{name: "command substitution", command: "$(fence --settings weaker.json -c id)", want: true},
+		{name: "leading env assignment", command: "FENCE_SANDBOX=0 fence -c id", want: true},
+		{name: "chained fence invocation", command: "echo ok && fence --settings weaker.json -c id", want: true},
 	}
 
 	for _, tc := range testCases {

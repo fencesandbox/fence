@@ -23,17 +23,17 @@ func (e *CommandBlockedError) Error() string {
 }
 
 // CheckCommand checks if a command is allowed by the configuration.
-// It parses shell command strings and checks each sub-command in pipelines/chains.
-// Returns nil if allowed, or CommandBlockedError if blocked.
+// It parses shell command strings using a shell AST parser, recursively unwraps
+// common command launchers/nested shells, and checks each command against policy.
+// Returns nil if allowed, or CommandBlockedError/SSHBlockedError if blocked.
 func CheckCommand(command string, cfg *config.Config) error {
 	if cfg == nil {
 		cfg = config.Default()
 	}
 
-	subCommands := parseShellCommand(command)
-
-	for _, subCmd := range subCommands {
-		if err := checkSingleCommand(subCmd, cfg); err != nil {
+	parsed := extractShellCommands(command)
+	for _, subCmd := range parsed.Commands {
+		if err := checkSingleCommandTokens(subCmd.Tokens, subCmd.Raw, cfg); err != nil {
 			return err
 		}
 	}
@@ -41,14 +41,9 @@ func CheckCommand(command string, cfg *config.Config) error {
 	return nil
 }
 
-// checkSingleCommand checks a single command (not a chain) against the policy.
-func checkSingleCommand(command string, cfg *config.Config) error {
-	command = strings.TrimSpace(command)
-	if command == "" {
-		return nil
-	}
-
-	actualTokens := normalizeCommandTokens(command)
+// checkSingleCommandTokens checks a single tokenized command against the policy.
+func checkSingleCommandTokens(tokens []string, raw string, cfg *config.Config) error {
+	actualTokens := normalizeTokenSlice(tokens)
 	if len(actualTokens) == 0 {
 		return nil
 	}
@@ -64,7 +59,7 @@ func checkSingleCommand(command string, cfg *config.Config) error {
 	for _, deny := range cfg.Command.Deny {
 		if matchesTokenizedCommandRule(actualTokens, normalizeCommandTokens(deny)) {
 			return &CommandBlockedError{
-				Command:       command,
+				Command:       raw,
 				BlockedPrefix: deny,
 				IsDefault:     false,
 			}
@@ -76,7 +71,7 @@ func checkSingleCommand(command string, cfg *config.Config) error {
 		for _, deny := range config.DefaultDeniedCommands {
 			if matchesTokenizedCommandRule(actualTokens, normalizeCommandTokens(deny)) {
 				return &CommandBlockedError{
-					Command:       command,
+					Command:       raw,
 					BlockedPrefix: deny,
 					IsDefault:     true,
 				}
@@ -85,155 +80,26 @@ func checkSingleCommand(command string, cfg *config.Config) error {
 	}
 
 	// Check SSH-specific policies if this is an SSH command
-	if err := CheckSSHCommand(command, cfg); err != nil {
+	if err := checkSSHCommandTokens(tokens, cfg); err != nil {
 		return err
 	}
 
 	return nil
 }
 
-// parseShellCommand splits a shell command string into individual commands.
-// Handles: pipes (|), logical operators (&&, ||), semicolons (;), and subshells.
+// parseShellCommand extracts individual command strings from a shell command.
+// Handles pipelines, chains, subshells, command/process substitutions,
+// control-flow blocks, nested shell invocations, and common command wrappers.
 func parseShellCommand(command string) []string {
-	var commands []string
-	var current strings.Builder
-	var inSingleQuote, inDoubleQuote bool
-	var parenDepth int
-
-	runes := []rune(command)
-	for i := 0; i < len(runes); i++ {
-		c := runes[i]
-
-		// Handle quotes
-		if c == '\'' && !inDoubleQuote {
-			inSingleQuote = !inSingleQuote
-			current.WriteRune(c)
-			continue
-		}
-		if c == '"' && !inSingleQuote {
-			inDoubleQuote = !inDoubleQuote
-			current.WriteRune(c)
-			continue
-		}
-
-		// Skip splitting inside quotes
-		if inSingleQuote || inDoubleQuote {
-			current.WriteRune(c)
-			continue
-		}
-
-		// Handle parentheses (subshells)
-		if c == '(' {
-			parenDepth++
-			current.WriteRune(c)
-			continue
-		}
-		if c == ')' {
-			parenDepth--
-			current.WriteRune(c)
-			continue
-		}
-
-		// Skip splitting inside subshells
-		if parenDepth > 0 {
-			current.WriteRune(c)
-			continue
-		}
-
-		// Handle shell operators
-		switch c {
-		case '|':
-			// Check for || (or just |)
-			if i+1 < len(runes) && runes[i+1] == '|' {
-				// ||
-				if s := strings.TrimSpace(current.String()); s != "" {
-					commands = append(commands, s)
-				}
-				current.Reset()
-				i++ // Skip second |
-			} else {
-				// Just a pipe
-				if s := strings.TrimSpace(current.String()); s != "" {
-					commands = append(commands, s)
-				}
-				current.Reset()
-			}
-		case '&':
-			// Check for &&
-			if i+1 < len(runes) && runes[i+1] == '&' {
-				if s := strings.TrimSpace(current.String()); s != "" {
-					commands = append(commands, s)
-				}
-				current.Reset()
-				i++ // Skip second &
-			} else {
-				// Background operator - keep in current command
-				current.WriteRune(c)
-			}
-		case ';':
-			if s := strings.TrimSpace(current.String()); s != "" {
-				commands = append(commands, s)
-			}
-			current.Reset()
-		default:
-			current.WriteRune(c)
-		}
-	}
-
-	// Add remaining command
-	if s := strings.TrimSpace(current.String()); s != "" {
-		commands = append(commands, s)
-	}
-
-	// Handle nested shell invocations like "bash -c 'git push'"
-	var expanded []string
-	for _, cmd := range commands {
-		expanded = append(expanded, expandShellInvocation(cmd)...)
-	}
-
-	return expanded
-}
-
-// expandShellInvocation detects patterns like "bash -c 'cmd'" or "sh -c 'cmd'"
-// and extracts the inner command for checking.
-func expandShellInvocation(command string) []string {
-	command = strings.TrimSpace(command)
-	if command == "" {
+	parsed := extractShellCommands(command)
+	if len(parsed.Commands) == 0 {
 		return nil
 	}
-
-	tokens := tokenizeCommand(command)
-	if len(tokens) < 3 {
-		return []string{command}
+	commands := make([]string, 0, len(parsed.Commands))
+	for _, cmd := range parsed.Commands {
+		commands = append(commands, cmd.Raw)
 	}
-
-	// Check for shell -c pattern
-	shell := filepath.Base(tokens[0])
-	isShell := shell == "sh" || shell == "bash" || shell == "zsh" ||
-		shell == "ksh" || shell == "dash" || shell == "fish"
-
-	if !isShell {
-		return []string{command}
-	}
-
-	// Look for -c flag (could be combined with other flags like -lc, -ic, etc.)
-	for i := 1; i < len(tokens)-1; i++ {
-		flag := tokens[i]
-		// Check for -c, -lc, -ic, -ilc, etc. (any flag containing 'c')
-		if strings.HasPrefix(flag, "-") && strings.Contains(flag, "c") {
-			// Next token is the command string
-			innerCmd := tokens[i+1]
-			// Recursively parse the inner command
-			innerCommands := parseShellCommand(innerCmd)
-			// Return both the outer command and inner commands
-			// (we check both for safety)
-			result := []string{command}
-			result = append(result, innerCommands...)
-			return result
-		}
-	}
-
-	return []string{command}
+	return commands
 }
 
 // tokenizeCommand splits a command string into tokens, respecting quotes.
@@ -283,13 +149,17 @@ func normalizeCommandTokens(command string) []string {
 		return nil
 	}
 
-	tokens := tokenizeCommand(command)
+	return normalizeTokenSlice(tokenizeCommand(command))
+}
+
+func normalizeTokenSlice(tokens []string) []string {
 	if len(tokens) == 0 {
 		return nil
 	}
 
-	tokens[0] = filepath.Base(tokens[0])
-	return tokens
+	normalized := append([]string(nil), tokens...)
+	normalized[0] = filepath.Base(normalized[0])
+	return normalized
 }
 
 // matchesPrefix checks if a command matches a blocked prefix.
@@ -416,7 +286,22 @@ func CheckSSHCommand(command string, cfg *config.Config) error {
 		return nil
 	}
 
-	host, remoteCmd, isSSH := parseSSHCommand(command)
+	parsed := extractShellCommands(command)
+	for _, subCmd := range parsed.Commands {
+		if err := checkSSHCommandTokens(subCmd.Tokens, cfg); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func checkSSHCommandTokens(tokens []string, cfg *config.Config) error {
+	if len(cfg.SSH.AllowedHosts) == 0 && len(cfg.SSH.DeniedHosts) == 0 {
+		return nil
+	}
+
+	host, remoteCmd, isSSH := parseSSHCommandTokens(tokens)
 	if !isSSH {
 		return nil
 	}
@@ -453,18 +338,51 @@ func CheckSSHCommand(command string, cfg *config.Config) error {
 		return nil
 	}
 
-	return checkSSHRemoteCommand(remoteCmd, cfg)
+	return checkSSHRemoteCommand(host, remoteCmd, cfg)
 }
 
 // checkSSHRemoteCommand checks if a remote command is allowed by SSH policy.
-// It parses the remote command into subcommands (handling &&, ||, ;, |) and validates each.
-func checkSSHRemoteCommand(remoteCmd string, cfg *config.Config) error {
-	// Parse into subcommands just like local commands to prevent bypass via chaining
-	// e.g., "git status && rm -rf /" should check both "git status" and "rm -rf /"
-	subCommands := parseShellCommand(remoteCmd)
+// It parses the remote command with the shell AST parser and validates every
+// extracted subcommand (including substitutions, subshells, and unwrapped launchers).
+func checkSSHRemoteCommand(host, remoteCmd string, cfg *config.Config) error {
+	parsed := extractShellCommands(remoteCmd)
 
-	for _, subCmd := range subCommands {
-		if err := checkSSHSingleCommand(subCmd, remoteCmd, cfg); err != nil {
+	// In allowlist mode, fail closed on unparseable or non-simple shell syntax
+	// (such as bare assignments or control-flow declarations) and on commands
+	// with leading variable assignments.
+	if !cfg.SSH.AllowAllCommands {
+		if parsed.ParseError != nil {
+			return &SSHBlockedError{
+				Host:          host,
+				RemoteCommand: remoteCmd,
+				Reason:        fmt.Sprintf("failed to parse remote command: %v", parsed.ParseError),
+			}
+		}
+		if parsed.HasNonSimple {
+			return &SSHBlockedError{
+				Host:          host,
+				RemoteCommand: remoteCmd,
+				Reason:        "remote command contains shell syntax not permitted in SSH allowlist mode",
+			}
+		}
+		if len(parsed.Commands) == 0 {
+			return &SSHBlockedError{
+				Host:          host,
+				RemoteCommand: remoteCmd,
+				Reason:        "remote command contains no allowlisted command",
+			}
+		}
+	}
+
+	for _, subCmd := range parsed.Commands {
+		if !cfg.SSH.AllowAllCommands && subCmd.HasAssignments {
+			return &SSHBlockedError{
+				Host:          host,
+				RemoteCommand: remoteCmd,
+				Reason:        fmt.Sprintf("command %q contains shell variable assignments not permitted in SSH allowlist mode", subCmd.Raw),
+			}
+		}
+		if err := checkSSHSingleCommandTokens(host, subCmd.Tokens, subCmd.Raw, remoteCmd, cfg); err != nil {
 			return err
 		}
 	}
@@ -472,9 +390,9 @@ func checkSSHRemoteCommand(remoteCmd string, cfg *config.Config) error {
 	return nil
 }
 
-// checkSSHSingleCommand checks a single SSH remote command against policy.
-func checkSSHSingleCommand(subCmd, fullRemoteCmd string, cfg *config.Config) error {
-	actualTokens := normalizeCommandTokens(subCmd)
+// checkSSHSingleCommandTokens checks a single tokenized SSH remote command against policy.
+func checkSSHSingleCommandTokens(host string, tokens []string, subCmd, fullRemoteCmd string, cfg *config.Config) error {
+	actualTokens := normalizeTokenSlice(tokens)
 	if len(actualTokens) == 0 {
 		return nil
 	}
@@ -485,6 +403,7 @@ func checkSSHSingleCommand(subCmd, fullRemoteCmd string, cfg *config.Config) err
 		for _, deny := range cfg.Command.Deny {
 			if matchesTokenizedCommandRule(actualTokens, normalizeCommandTokens(deny)) {
 				return &SSHBlockedError{
+					Host:          host,
 					RemoteCommand: fullRemoteCmd,
 					Reason:        fmt.Sprintf("command %q matches inherited global deny %q", subCmd, deny),
 				}
@@ -495,6 +414,7 @@ func checkSSHSingleCommand(subCmd, fullRemoteCmd string, cfg *config.Config) err
 			for _, deny := range config.DefaultDeniedCommands {
 				if matchesTokenizedCommandRule(actualTokens, normalizeCommandTokens(deny)) {
 					return &SSHBlockedError{
+						Host:          host,
 						RemoteCommand: fullRemoteCmd,
 						Reason:        fmt.Sprintf("command %q matches inherited default deny %q", subCmd, deny),
 					}
@@ -507,6 +427,7 @@ func checkSSHSingleCommand(subCmd, fullRemoteCmd string, cfg *config.Config) err
 	for _, deny := range cfg.SSH.DeniedCommands {
 		if matchesTokenizedCommandRule(actualTokens, normalizeCommandTokens(deny)) {
 			return &SSHBlockedError{
+				Host:          host,
 				RemoteCommand: fullRemoteCmd,
 				Reason:        fmt.Sprintf("command %q matches ssh.deniedCommands %q", subCmd, deny),
 			}
@@ -527,6 +448,7 @@ func checkSSHSingleCommand(subCmd, fullRemoteCmd string, cfg *config.Config) err
 		}
 		// Not in allowlist
 		return &SSHBlockedError{
+			Host:          host,
 			RemoteCommand: fullRemoteCmd,
 			Reason:        fmt.Sprintf("command %q not in ssh.allowedCommands", subCmd),
 		}
@@ -534,6 +456,7 @@ func checkSSHSingleCommand(subCmd, fullRemoteCmd string, cfg *config.Config) err
 
 	// No allowedCommands configured and not in denylist mode = deny all remote commands
 	return &SSHBlockedError{
+		Host:          host,
 		RemoteCommand: fullRemoteCmd,
 		Reason:        "no ssh.allowedCommands configured (allowlist mode requires explicit commands)",
 	}
@@ -547,7 +470,10 @@ func parseSSHCommand(command string) (string, string, bool) {
 		return "", "", false
 	}
 
-	tokens := tokenizeCommand(command)
+	return parseSSHCommandTokens(tokenizeCommand(command))
+}
+
+func parseSSHCommandTokens(tokens []string) (string, string, bool) {
 	if len(tokens) == 0 {
 		return "", "", false
 	}
@@ -562,6 +488,7 @@ func parseSSHCommand(command string) (string, string, bool) {
 	var host string
 	var remoteCmd string
 	skipNext := false
+	endOfOpts := false
 
 	for i := 1; i < len(tokens); i++ {
 		if skipNext {
@@ -571,18 +498,23 @@ func parseSSHCommand(command string) (string, string, bool) {
 
 		arg := tokens[i]
 
+		if !endOfOpts && arg == "--" {
+			endOfOpts = true
+			continue
+		}
+
 		// Skip options that take arguments
-		if arg == "-p" || arg == "-l" || arg == "-i" || arg == "-o" ||
+		if !endOfOpts && (arg == "-p" || arg == "-l" || arg == "-i" || arg == "-o" ||
 			arg == "-F" || arg == "-J" || arg == "-W" || arg == "-b" ||
 			arg == "-c" || arg == "-D" || arg == "-E" || arg == "-e" ||
 			arg == "-I" || arg == "-L" || arg == "-m" || arg == "-O" ||
-			arg == "-Q" || arg == "-R" || arg == "-S" || arg == "-w" {
+			arg == "-Q" || arg == "-R" || arg == "-S" || arg == "-w") {
 			skipNext = true
 			continue
 		}
 
 		// Skip single-char options (like -v, -t, -n, etc.)
-		if strings.HasPrefix(arg, "-") {
+		if !endOfOpts && strings.HasPrefix(arg, "-") {
 			continue
 		}
 
