@@ -424,6 +424,157 @@ func TestMacOS_ProfileNetworkSection(t *testing.T) {
 	}
 }
 
+// TestMacOS_LocalNetworkRules verifies the AllowLocalBinding / AllowLocalOutbound
+// policy matrix in GenerateSandboxProfile.
+//
+// Regression coverage for issue #236:
+//   - network-outbound MUST filter on `(remote ip "localhost:*")`, never
+//     `(local ip "localhost:*")` (which matches the socket's own local endpoint
+//     and permits outbound connections to arbitrary external/LAN destinations).
+//   - AllowLocalOutbound MUST work independently of AllowLocalBinding.
+func TestMacOS_LocalNetworkRules(t *testing.T) {
+	const (
+		bindRule           = `(allow network-bind (local ip "localhost:*"))`
+		inboundRule        = `(allow network-inbound (local ip "localhost:*"))`
+		remoteOutboundRule = `(allow network-outbound (remote ip "localhost:*"))`
+		buggyLocalOutbound = `(allow network-outbound (local ip`
+	)
+
+	tests := []struct {
+		name               string
+		allowLocalBinding  bool
+		allowLocalOutbound bool
+		wantContains       []string
+		wantNotContain     []string
+	}{
+		{
+			name:               "both disabled",
+			allowLocalBinding:  false,
+			allowLocalOutbound: false,
+			wantNotContain:     []string{bindRule, inboundRule, remoteOutboundRule, buggyLocalOutbound},
+		},
+		{
+			name:               "binding only",
+			allowLocalBinding:  true,
+			allowLocalOutbound: false,
+			wantContains:       []string{bindRule, inboundRule},
+			wantNotContain:     []string{remoteOutboundRule, buggyLocalOutbound},
+		},
+		{
+			name:               "outbound only without binding",
+			allowLocalBinding:  false,
+			allowLocalOutbound: true,
+			wantContains:       []string{remoteOutboundRule},
+			wantNotContain:     []string{bindRule, inboundRule, buggyLocalOutbound},
+		},
+		{
+			name:               "both enabled",
+			allowLocalBinding:  true,
+			allowLocalOutbound: true,
+			wantContains:       []string{bindRule, inboundRule, remoteOutboundRule},
+			wantNotContain:     []string{buggyLocalOutbound},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			profile := GenerateSandboxProfile(MacOSSandboxParams{
+				Command:                 "echo test",
+				NeedsNetworkRestriction: true,
+				HTTPProxyPort:           8080,
+				SOCKSProxyPort:          1080,
+				AllowLocalBinding:       tt.allowLocalBinding,
+				AllowLocalOutbound:      tt.allowLocalOutbound,
+			})
+
+			for _, want := range tt.wantContains {
+				if !strings.Contains(profile, want) {
+					t.Errorf("profile should contain %q, got:\n%s", want, profile)
+				}
+			}
+			for _, notWant := range tt.wantNotContain {
+				if strings.Contains(profile, notWant) {
+					t.Errorf("profile should NOT contain %q, got:\n%s", notWant, profile)
+				}
+			}
+		})
+	}
+}
+
+// TestWrapCommandMacOS_LocalNetworkInheritance verifies WrapCommandMacOS
+// translates NetworkConfig.AllowLocalBinding and AllowLocalOutbound (including
+// nil inheritance and explicit overrides) into the expected Seatbelt rules.
+func TestWrapCommandMacOS_LocalNetworkInheritance(t *testing.T) {
+	const (
+		bindRule           = `(allow network-bind (local ip "localhost:*"))`
+		inboundRule        = `(allow network-inbound (local ip "localhost:*"))`
+		remoteOutboundRule = `(allow network-outbound (remote ip "localhost:*"))`
+		buggyLocalOutbound = `(allow network-outbound (local ip`
+	)
+
+	tests := []struct {
+		name               string
+		allowLocalBinding  bool
+		allowLocalOutbound *bool
+		wantContains       []string
+		wantNotContain     []string
+	}{
+		{
+			name:               "default config blocks both",
+			allowLocalBinding:  false,
+			allowLocalOutbound: nil,
+			wantNotContain:     []string{bindRule, inboundRule, remoteOutboundRule, buggyLocalOutbound},
+		},
+		{
+			name:               "allowLocalBinding inherits allowLocalOutbound when nil",
+			allowLocalBinding:  true,
+			allowLocalOutbound: nil,
+			wantContains:       []string{bindRule, inboundRule, remoteOutboundRule},
+			wantNotContain:     []string{buggyLocalOutbound},
+		},
+		{
+			name:               "allowLocalBinding with explicit allowLocalOutbound=false",
+			allowLocalBinding:  true,
+			allowLocalOutbound: boolPtr(false),
+			wantContains:       []string{bindRule, inboundRule},
+			wantNotContain:     []string{remoteOutboundRule, buggyLocalOutbound},
+		},
+		{
+			name:               "explicit allowLocalOutbound=true without allowLocalBinding",
+			allowLocalBinding:  false,
+			allowLocalOutbound: boolPtr(true),
+			wantContains:       []string{remoteOutboundRule},
+			wantNotContain:     []string{bindRule, inboundRule, buggyLocalOutbound},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &config.Config{
+				Network: config.NetworkConfig{
+					AllowLocalBinding:  tt.allowLocalBinding,
+					AllowLocalOutbound: tt.allowLocalOutbound,
+				},
+			}
+			cmd, err := WrapCommandMacOS(cfg, "true", "", 8080, 1080, nil, nil, false, ShellModeDefault, false)
+			if err != nil {
+				t.Fatalf("WrapCommandMacOS: %v", err)
+			}
+
+			for _, want := range tt.wantContains {
+				if !strings.Contains(cmd, want) {
+					t.Errorf("wrapped command should contain %q, got:\n%s", want, cmd)
+				}
+			}
+			for _, notWant := range tt.wantNotContain {
+				if strings.Contains(cmd, notWant) {
+					t.Errorf("wrapped command should NOT contain %q, got:\n%s", notWant, cmd)
+				}
+			}
+		})
+	}
+}
+
 // TestMacOS_TMPDIRSocketPathsInProfile verifies that the profile permits Unix socket
 // bind/connect under fence's own TMPDIR (/tmp/fence + /private/tmp/fence mirror)
 // when network is restricted. Fence redirects TMPDIR into this directory, so

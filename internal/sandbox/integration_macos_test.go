@@ -4,9 +4,11 @@ package sandbox
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -326,6 +328,294 @@ func TestMacOS_ProxyAllowsAllowedDomains(t *testing.T) {
 
 	assertAllowed(t, result)
 	assertContains(t, result.Stdout, marker)
+}
+
+// startLoopbackTCPListener binds a TCP listener on host ("127.0.0.1:0" or
+// "[::1]:0") and accepts/closes connections until cleanup is called.
+func startLoopbackTCPListener(t *testing.T, network, addr string) (port int, cleanup func(), ok bool) {
+	t.Helper()
+	ln, err := net.Listen(network, addr)
+	if err != nil {
+		return 0, nil, false
+	}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+	return ln.Addr().(*net.TCPAddr).Port, func() { _ = ln.Close() }, true
+}
+
+// TestMacOS_AllowLocalOutboundBlocksNonLoopback verifies regression #236 end-to-end:
+// when allowLocalBinding and allowLocalOutbound are both true, Seatbelt must
+// permit outbound connections to localhost/loopback while still blocking direct
+// outbound TCP and UDP connections to non-loopback addresses (LAN, metadata,
+// public internet) with EPERM.
+func TestMacOS_AllowLocalOutboundBlocksNonLoopback(t *testing.T) {
+	skipIfAlreadySandboxed(t)
+	skipIfCommandNotFound(t, "python3")
+
+	port4, cleanup4, ok4 := startLoopbackTCPListener(t, "tcp4", "127.0.0.1:0")
+	if !ok4 {
+		t.Fatal("failed to start IPv4 loopback listener")
+	}
+	defer cleanup4()
+
+	port6, cleanup6, ok6 := startLoopbackTCPListener(t, "tcp6", "[::1]:0")
+	if ok6 {
+		defer cleanup6()
+	}
+
+	workspace := createTempWorkspace(t)
+	cfg := testConfigWithWorkspace(workspace)
+	cfg.Network.AllowLocalBinding = true
+	cfg.Network.AllowLocalOutbound = boolPtr(true)
+
+	pythonCode := fmt.Sprintf(`import errno, socket, sys
+
+def expect_connect_ok(family, host, port):
+    s = socket.socket(family, socket.SOCK_STREAM)
+    s.settimeout(2.0)
+    try:
+        s.connect((host, port))
+    finally:
+        s.close()
+
+def expect_tcp_eperm(host, port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.5)
+    try:
+        s.connect((host, port))
+    except OSError as e:
+        if e.errno != errno.EPERM:
+            sys.exit(f"expected EPERM for tcp {host}:{port}, got errno={e.errno} ({e})")
+    else:
+        sys.exit(f"expected EPERM for tcp {host}:{port}, but connect succeeded")
+    finally:
+        s.close()
+
+def expect_udp_eperm(host, port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(0.5)
+    try:
+        s.sendto(b"probe", (host, port))
+    except OSError as e:
+        if e.errno != errno.EPERM:
+            sys.exit(f"expected EPERM for udp {host}:{port}, got errno={e.errno} ({e})")
+    else:
+        sys.exit(f"expected EPERM for udp {host}:{port}, but sendto succeeded")
+    finally:
+        s.close()
+
+expect_connect_ok(socket.AF_INET, "127.0.0.1", %d)
+if %d > 0:
+    expect_connect_ok(socket.AF_INET6, "::1", %d)
+
+expect_tcp_eperm("192.0.2.1", 80)
+expect_tcp_eperm("169.254.169.254", 80)
+expect_udp_eperm("192.0.2.1", 53)
+print("OK")
+`, port4, port6, port6)
+
+	result := runUnderSandboxWithTimeout(t, cfg, `python3 -c '`+pythonCode+`'`, workspace, 15*time.Second)
+
+	assertAllowed(t, result)
+	assertContains(t, result.Stdout, "OK")
+}
+
+// TestMacOS_AllowLocalOutboundWorksWithoutLocalBinding verifies that setting
+// allowLocalOutbound=true with allowLocalBinding=false allows outbound
+// localhost connections while keeping local bind() and non-loopback outbound
+// connections blocked with EPERM.
+func TestMacOS_AllowLocalOutboundWorksWithoutLocalBinding(t *testing.T) {
+	skipIfAlreadySandboxed(t)
+	skipIfCommandNotFound(t, "python3")
+
+	port4, cleanup4, ok4 := startLoopbackTCPListener(t, "tcp4", "127.0.0.1:0")
+	if !ok4 {
+		t.Fatal("failed to start IPv4 loopback listener")
+	}
+	defer cleanup4()
+
+	port6, cleanup6, ok6 := startLoopbackTCPListener(t, "tcp6", "[::1]:0")
+	if ok6 {
+		defer cleanup6()
+	}
+
+	workspace := createTempWorkspace(t)
+	cfg := testConfigWithWorkspace(workspace)
+	cfg.Network.AllowLocalBinding = false
+	cfg.Network.AllowLocalOutbound = boolPtr(true)
+
+	pythonCode := fmt.Sprintf(`import errno, socket, sys
+
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(2.0)
+try:
+    s.connect(("127.0.0.1", %d))
+finally:
+    s.close()
+
+if %d > 0:
+    s6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    s6.settimeout(2.0)
+    try:
+        s6.connect(("::1", %d))
+    finally:
+        s6.close()
+
+sb = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+try:
+    sb.bind(("127.0.0.1", 0))
+except OSError as e:
+    if e.errno != errno.EPERM:
+        sys.exit(f"expected EPERM for bind, got errno={e.errno} ({e})")
+else:
+    sys.exit("expected EPERM for bind, but bind succeeded")
+finally:
+    sb.close()
+
+se = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+se.settimeout(0.5)
+try:
+    se.connect(("192.0.2.1", 80))
+except OSError as e:
+    if e.errno != errno.EPERM:
+        sys.exit(f"expected EPERM for external tcp, got errno={e.errno} ({e})")
+else:
+    sys.exit("expected EPERM for external tcp, but connect succeeded")
+finally:
+    se.close()
+
+print("OK")
+`, port4, port6, port6)
+
+	result := runUnderSandboxWithTimeout(t, cfg, `python3 -c '`+pythonCode+`'`, workspace, 15*time.Second)
+
+	assertAllowed(t, result)
+	assertContains(t, result.Stdout, "OK")
+}
+
+// TestMacOS_AllowLocalBindingWithoutLocalOutbound verifies that setting
+// allowLocalBinding=true with allowLocalOutbound=false allows a sandboxed
+// server to bind, listen, accept, and reply on localhost while blocking
+// outbound connections to other localhost ports with EPERM.
+func TestMacOS_AllowLocalBindingWithoutLocalOutbound(t *testing.T) {
+	skipIfAlreadySandboxed(t)
+	skipIfCommandNotFound(t, "python3")
+
+	blockedPort, cleanupBlocked, ok := startLoopbackTCPListener(t, "tcp4", "127.0.0.1:0")
+	if !ok {
+		t.Fatal("failed to start IPv4 loopback listener")
+	}
+	defer cleanupBlocked()
+
+	workspace := createTempWorkspace(t)
+	cfg := testConfigWithWorkspace(workspace)
+	cfg.Network.AllowLocalBinding = true
+	cfg.Network.AllowLocalOutbound = boolPtr(false)
+
+	portFile := filepath.Join(workspace, "server.port")
+	clientErrCh := make(chan error, 1)
+	stopClient := make(chan struct{})
+	defer close(stopClient)
+
+	go func() {
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			select {
+			case <-stopClient:
+				return
+			default:
+			}
+			data, err := os.ReadFile(portFile) //nolint:gosec
+			if err != nil || strings.TrimSpace(string(data)) == "" {
+				time.Sleep(25 * time.Millisecond)
+				continue
+			}
+			port, err := strconv.Atoi(strings.TrimSpace(string(data)))
+			if err != nil {
+				clientErrCh <- fmt.Errorf("invalid port file %q: %w", string(data), err)
+				return
+			}
+			conn, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", port), 2*time.Second)
+			if err != nil {
+				clientErrCh <- fmt.Errorf("dial sandboxed server: %w", err)
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+			if _, err := conn.Write([]byte("ping")); err != nil {
+				clientErrCh <- fmt.Errorf("write to sandboxed server: %w", err)
+				return
+			}
+			buf := make([]byte, 16)
+			n, err := conn.Read(buf)
+			if err != nil {
+				clientErrCh <- fmt.Errorf("read from sandboxed server: %w", err)
+				return
+			}
+			if string(buf[:n]) != "pong:ping" {
+				clientErrCh <- fmt.Errorf("unexpected response %q", string(buf[:n]))
+				return
+			}
+			clientErrCh <- nil
+			return
+		}
+		clientErrCh <- fmt.Errorf("timed out waiting for sandboxed server port file")
+	}()
+
+	pythonCode := fmt.Sprintf(`import errno, os, socket, sys
+
+# Outbound connect to localhost must be denied with EPERM
+sc = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sc.settimeout(0.5)
+try:
+    sc.connect(("127.0.0.1", %d))
+except OSError as e:
+    if e.errno != errno.EPERM:
+        sys.exit(f"expected EPERM for localhost outbound, got errno={e.errno} ({e})")
+else:
+    sys.exit("expected EPERM for localhost outbound, but connect succeeded")
+finally:
+    sc.close()
+
+# Binding, listening, accepting, and replying must work
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.settimeout(8.0)
+try:
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    tmp_path = %q + ".tmp"
+    with open(tmp_path, "w") as f:
+        f.write(str(srv.getsockname()[1]))
+    os.replace(tmp_path, %q)
+    conn, _ = srv.accept()
+    try:
+        conn.settimeout(2.0)
+        data = conn.recv(64)
+        conn.sendall(b"pong:" + data)
+    finally:
+        conn.close()
+finally:
+    srv.close()
+
+print("OK")
+`, blockedPort, portFile, portFile)
+
+	result := runUnderSandboxWithTimeout(t, cfg, `python3 -c '`+pythonCode+`'`, workspace, 15*time.Second)
+
+	assertAllowed(t, result)
+	assertContains(t, result.Stdout, "OK")
+	if result.Succeeded() {
+		if err := <-clientErrCh; err != nil {
+			t.Errorf("host client exchange with sandboxed server failed: %v", err)
+		}
+	}
 }
 
 // ============================================================================
