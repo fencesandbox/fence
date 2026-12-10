@@ -202,6 +202,81 @@ func TestMacOS_SeatbeltAllowsTmpFence(t *testing.T) {
 	assertFileExists(t, testFile)
 }
 
+// TestMacOS_SeatbeltAllowsProcessSubstitution verifies regression #234 end-to-end:
+// bash output and input process substitution (>(...) and <(...)) and direct
+// /dev/fd/N writes work under Seatbelt while XNU still blocks escalating an
+// O_RDONLY file descriptor via /dev/fd/N.
+func TestMacOS_SeatbeltAllowsProcessSubstitution(t *testing.T) {
+	skipIfAlreadySandboxed(t)
+
+	t.Run("output_and_input_procsub", func(t *testing.T) {
+		for _, defaultDenyRead := range []bool{false, true} {
+			mode := "default"
+			if defaultDenyRead {
+				mode = "defaultDenyRead"
+			}
+			t.Run(mode, func(t *testing.T) {
+				workspace := createTempWorkspace(t)
+				cfg := testConfigWithWorkspace(workspace)
+				cfg.Filesystem.DefaultDenyRead = defaultDenyRead
+				if defaultDenyRead {
+					cfg.Filesystem.AllowRead = []string{workspace}
+				}
+
+				outFile := filepath.Join(workspace, "tee.out")
+				cmd := fmt.Sprintf(`set -e
+exec 9>&1
+echo fd9_ok > /dev/fd/9
+cat <(echo procsub_in_ok)
+(echo hi > >(tee %q)) | cat
+`, outFile)
+
+				result := runUnderSandbox(t, cfg, cmd, workspace)
+				assertAllowed(t, result)
+				if strings.Contains(result.Stderr, "Operation not permitted") {
+					t.Errorf("unexpected EPERM in stderr: %q", result.Stderr)
+				}
+				assertContains(t, result.Stdout, "fd9_ok")
+				assertContains(t, result.Stdout, "procsub_in_ok")
+
+				data, err := os.ReadFile(outFile) //nolint:gosec
+				if err != nil {
+					t.Fatalf("failed to read tee output file: %v", err)
+				}
+				if strings.TrimSpace(string(data)) != "hi" {
+					t.Errorf("tee output = %q, want %q", string(data), "hi")
+				}
+			})
+		}
+	})
+
+	t.Run("cannot_escalate_readonly_fd", func(t *testing.T) {
+		skipIfCommandNotFound(t, "python3")
+
+		workspace := createTempWorkspace(t)
+		cfg := testConfigWithWorkspace(workspace)
+
+		pythonCode := `import errno, os, sys
+fd = os.open("/etc/hosts", os.O_RDONLY)
+try:
+    try:
+        wfd = os.open(f"/dev/fd/{fd}", os.O_WRONLY)
+    except OSError as e:
+        if e.errno not in (errno.EACCES, errno.EPERM):
+            sys.exit(f"unexpected errno {e.errno}: {e}")
+        print("BLOCKED")
+    else:
+        os.close(wfd)
+        sys.exit("unexpectedly escalated O_RDONLY fd to O_WRONLY via /dev/fd")
+finally:
+    os.close(fd)`
+
+		result := runUnderSandbox(t, cfg, `python3 -c '`+pythonCode+`'`, workspace)
+		assertAllowed(t, result)
+		assertContains(t, result.Stdout, "BLOCKED")
+	})
+}
+
 // TestMacOS_SeatbeltAllowsUnixSocketBindUnderTMPDIR verifies a Unix socket can
 // actually be BOUND inside fence's own TMPDIR (/tmp/fence). Fence redirects
 // TMPDIR there for every sandboxed process, so sockets must work without user
