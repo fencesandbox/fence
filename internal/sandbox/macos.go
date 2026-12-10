@@ -616,11 +616,12 @@ func GenerateSandboxProfile(params MacOSSandboxParams) string {
 			profile.WriteString(`(allow network-bind (local ip "localhost:*"))
 (allow network-inbound (local ip "localhost:*"))
 `)
-			// Process can make outbound connections to localhost
-			if params.AllowLocalOutbound {
-				profile.WriteString(`(allow network-outbound (local ip "localhost:*"))
+		}
+
+		if params.AllowLocalOutbound {
+			// Allow outbound connections to localhost/loopback
+			profile.WriteString(`(allow network-outbound (remote ip "localhost:*"))
 `)
-			}
 		}
 
 		if params.AllowAllUnixSockets {
