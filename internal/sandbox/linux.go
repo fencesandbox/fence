@@ -295,7 +295,7 @@ func NewLinuxBridge(httpProxyPort, socksProxyPort int, debug bool) (*LinuxBridge
 	// Start HTTP bridge: Unix socket -> TCP proxy
 	httpArgs := []string{
 		fmt.Sprintf("UNIX-LISTEN:%s,fork,reuseaddr", httpSocketPath),
-		fmt.Sprintf("TCP:localhost:%d", httpProxyPort),
+		fmt.Sprintf("TCP:127.0.0.1:%d", httpProxyPort),
 	}
 	bridge.httpProcess = exec.Command("socat", httpArgs...) //nolint:gosec // args constructed from trusted input
 	if debug {
@@ -308,7 +308,7 @@ func NewLinuxBridge(httpProxyPort, socksProxyPort int, debug bool) (*LinuxBridge
 	// Start SOCKS bridge: Unix socket -> TCP proxy
 	socksArgs := []string{
 		fmt.Sprintf("UNIX-LISTEN:%s,fork,reuseaddr", socksSocketPath),
-		fmt.Sprintf("TCP:localhost:%d", socksProxyPort),
+		fmt.Sprintf("TCP:127.0.0.1:%d", socksProxyPort),
 	}
 	bridge.socksProcess = exec.Command("socat", socksArgs...) //nolint:gosec // args constructed from trusted input
 	if debug {
