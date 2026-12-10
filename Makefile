@@ -8,7 +8,7 @@ BINARY_UNIX=$(BINARY_NAME)_unix
 
 # Pin Go toolchain to go.mod so local builds and linters match CI regardless of host Go version
 GO_VERSION := $(shell awk '/^toolchain /{sub(/^go/, "", $$2); tc=$$2} /^go /{gv=$$2} END{print (tc ? tc : gv)}' go.mod)
-GOTOOLCHAIN ?= go$(GO_VERSION)
+GOTOOLCHAIN := go$(GO_VERSION)
 export GOTOOLCHAIN
 
 # Tool versions and repo-local bin directory
