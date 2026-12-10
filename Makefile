@@ -6,9 +6,17 @@ GOMOD=$(GOCMD) mod
 BINARY_NAME=fence
 BINARY_UNIX=$(BINARY_NAME)_unix
 
-# Tool versions
+# Pin Go toolchain to go.mod so local builds and linters match CI regardless of host Go version
+GO_VERSION := $(shell awk '/^toolchain /{sub(/^go/, "", $$2); tc=$$2} /^go /{gv=$$2} END{print (tc ? tc : gv)}' go.mod)
+GOTOOLCHAIN := go$(GO_VERSION)
+export GOTOOLCHAIN
+
+# Tool versions and repo-local bin directory
 GOFUMPT_VERSION=v0.10.0
 GOLANGCI_LINT_VERSION=v2.11.4
+BIN_DIR := $(CURDIR)/.bin
+GOFUMPT := $(BIN_DIR)/gofumpt-$(GOFUMPT_VERSION)
+GOLANGCI_LINT := $(BIN_DIR)/golangci-lint-$(GOLANGCI_LINT_VERSION)-$(GOTOOLCHAIN)
 
 # Platform matrix for cross-platform operations
 PLATFORMS := darwin/amd64 darwin/arm64 linux/amd64 linux/arm64
@@ -56,10 +64,20 @@ build-darwin:
 	@echo "🍎 Building for macOS..."
 	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GOBUILD) -o $(BINARY_NAME)_darwin -v ./cmd/fence
 
-install-lint-tools:
-	@echo "📦 Installing linting tools..."
-	go install mvdan.cc/gofumpt@$(GOFUMPT_VERSION)
-	go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
+$(GOFUMPT):
+	@echo "📦 Installing gofumpt $(GOFUMPT_VERSION)..."
+	@mkdir -p "$(BIN_DIR)"
+	GOBIN="$(BIN_DIR)" $(GOCMD) install mvdan.cc/gofumpt@$(GOFUMPT_VERSION)
+	@mv "$(BIN_DIR)/gofumpt" "$@"
+
+$(GOLANGCI_LINT):
+	@echo "📦 Installing golangci-lint $(GOLANGCI_LINT_VERSION) ($(GOTOOLCHAIN))..."
+	@mkdir -p "$(BIN_DIR)"
+	GOBIN="$(BIN_DIR)" $(GOCMD) install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
+	@mv "$(BIN_DIR)/golangci-lint" "$@"
+	"$@" cache clean
+
+install-lint-tools: $(GOFUMPT) $(GOLANGCI_LINT)
 	@echo "✅ Linting tools installed"
 
 setup: deps install-lint-tools
@@ -71,13 +89,13 @@ setup-ci: deps install-lint-tools
 run: build
 	./$(BINARY_NAME)
 
-fmt:
+fmt: $(GOFUMPT)
 	@echo "📝 Formatting code..."
-	gofumpt -w .
+	"$(GOFUMPT)" -w .
 
-fmt-check:
+fmt-check: $(GOFUMPT)
 	@echo "📝 Checking code formatting..."
-	@files=$$(gofumpt -l .); \
+	@files=$$("$(GOFUMPT)" -l .); \
 	if [ -n "$$files" ]; then \
 		echo "$$files"; \
 		echo "Run 'make fmt' to format these files."; \
@@ -85,20 +103,20 @@ fmt-check:
 	fi
 
 # Base lint command with argument pass-through
-LINT_CMD = CGO_ENABLED=0 GOOS=$(word 1,$(subst /, ,$1)) GOARCH=$(word 2,$(subst /, ,$1)) golangci-lint run --allow-parallel-runners $(ARGS)
+LINT_CMD = CGO_ENABLED=0 GOOS=$(word 1,$(subst /, ,$1)) GOARCH=$(word 2,$(subst /, ,$1)) "$(GOLANGCI_LINT)" run --allow-parallel-runners $(ARGS)
 
 # Lint for current platform use ARGS="..." for options like --fix
 # This is also used in CI for matrix builds
-lint:
+lint: $(GOLANGCI_LINT)
 	@echo "🔍 Linting for current platform..."
 	$(call LINT_CMD,$(shell go env GOOS)/$(shell go env GOARCH))
 
 # All platforms
-lint-all:
+lint-all: $(GOLANGCI_LINT)
 	@set -e; $(foreach platform,$(PLATFORMS),echo "Linting $(platform)$(if $(ARGS), with: $(ARGS))..."; $(call LINT_CMD,$(platform));)
 
 # Single platform use PLATFORM=os/arch
-lint-platform:
+lint-platform: $(GOLANGCI_LINT)
 	@$(if $(PLATFORM),,$(error Usage: make lint-platform PLATFORM=os/arch [ARGS="..."]))
 	@echo "Linting $(PLATFORM)$(if $(ARGS), with: $(ARGS))..."
 	@$(call LINT_CMD,$(PLATFORM))
