@@ -618,6 +618,103 @@ print("OK")
 	}
 }
 
+// TestMacOS_GitSSHCommandProxyThroughSOCKS verifies regression #237 end-to-end:
+//   - GIT_SSH_COMMAND uses 127.0.0.1 (not localhost), pins /usr/bin/nc, and sets
+//     bounded ConnectTimeout / ServerAliveInterval / ServerAliveCountMax options.
+//   - /usr/bin/nc -X 5 -x 127.0.0.1:<socksPort> relays cleanly through Fence's
+//     SOCKS5 proxy without Apple nc's `error = 0 61` stdout pollution.
+//   - ssh invoked through $GIT_SSH_COMMAND reaches an allowed target via SOCKS5
+//     even when direct localhost outbound is blocked by Seatbelt.
+func TestMacOS_GitSSHCommandProxyThroughSOCKS(t *testing.T) {
+	skipIfAlreadySandboxed(t)
+	skipIfCommandNotFound(t, "ssh")
+
+	// Start a marker TCP server on 127.0.0.1 to check clean nc stdout relay.
+	markerLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen marker server: %v", err)
+	}
+	defer func() { _ = markerLn.Close() }()
+	markerPort := markerLn.Addr().(*net.TCPAddr).Port
+	const marker = "CLEAN_SOCKS_RELAY"
+	go func() {
+		for {
+			conn, err := markerLn.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = conn.Write([]byte(marker))
+			_ = conn.Close()
+		}
+	}()
+
+	// Start a fake SSH server on 127.0.0.1 that records the client SSH banner.
+	sshLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen fake ssh server: %v", err)
+	}
+	defer func() { _ = sshLn.Close() }()
+	sshPort := sshLn.Addr().(*net.TCPAddr).Port
+	bannerCh := make(chan string, 1)
+	go func() {
+		conn, err := sshLn.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		_, _ = conn.Write([]byte("SSH-2.0-FenceFakeSSH\r\n"))
+		buf := make([]byte, 128)
+		n, _ := conn.Read(buf)
+		bannerCh <- string(buf[:n])
+	}()
+
+	workspace := createTempWorkspace(t)
+	cfg := testConfigWithNetwork("127.0.0.1")
+	cfg.Filesystem.AllowWrite = []string{workspace}
+	// Explicitly block direct localhost outbound so traffic MUST traverse the SOCKS5 proxy.
+	cfg.Network.AllowLocalBinding = false
+	cfg.Network.AllowLocalOutbound = boolPtr(false)
+
+	// 1. Verify GIT_SSH_COMMAND flags and clean nc SOCKS5 relay with zero stdout pollution.
+	cmd := fmt.Sprintf(`
+set -e
+case "$GIT_SSH_COMMAND" in
+  *localhost:*) echo "unexpected localhost in GIT_SSH_COMMAND: $GIT_SSH_COMMAND" >&2; exit 1 ;;
+  *"-o ConnectTimeout=15"*) ;;
+  *) echo "missing ConnectTimeout in GIT_SSH_COMMAND: $GIT_SSH_COMMAND" >&2; exit 1 ;;
+esac
+case "$GIT_SSH_COMMAND" in
+  *"-o ServerAliveInterval=10"*"-o ServerAliveCountMax=3"*"/usr/bin/nc -X 5 -x 127.0.0.1:"*) ;;
+  *) echo "unexpected GIT_SSH_COMMAND format: $GIT_SSH_COMMAND" >&2; exit 1 ;;
+esac
+
+socks_port="${ALL_PROXY##*:}"
+out=$(/usr/bin/nc -X 5 -x "127.0.0.1:${socks_port}" 127.0.0.1 %d)
+if [ "$out" != %q ]; then
+  printf 'unexpected nc stdout: %%q\n' "$out" >&2
+  exit 1
+fi
+
+# Exercise $GIT_SSH_COMMAND end-to-end against the fake SSH server (expected to exit non-zero when server closes after banner).
+eval "$GIT_SSH_COMMAND -o BatchMode=yes -o StrictHostKeyChecking=no -p %d 127.0.0.1" >/dev/null 2>&1 || true
+echo "SSH_RELAY_OK"
+`, markerPort, marker, sshPort)
+
+	result := runUnderSandboxWithTimeout(t, cfg, cmd, workspace, 15*time.Second)
+	assertAllowed(t, result)
+	assertContains(t, result.Stdout, "SSH_RELAY_OK")
+
+	select {
+	case banner := <-bannerCh:
+		if !strings.HasPrefix(banner, "SSH-2.0-") {
+			t.Errorf("fake SSH server received unexpected banner %q, want prefix SSH-2.0-", banner)
+		}
+	case <-time.After(2 * time.Second):
+		t.Errorf("fake SSH server did not receive client banner via GIT_SSH_COMMAND SOCKS5 proxy")
+	}
+}
+
 // ============================================================================
 // Python Compatibility Tests
 // ============================================================================

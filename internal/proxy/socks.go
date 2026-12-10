@@ -10,14 +10,21 @@ import (
 	"github.com/things-go/go-socks5"
 )
 
+const (
+	defaultSOCKSDialTimeout = 10 * time.Second
+	defaultSOCKSKeepAlive   = 30 * time.Second
+)
+
 // SOCKSProxy is a SOCKS5 proxy server with domain filtering.
 type SOCKSProxy struct {
-	server   *socks5.Server
-	listener net.Listener
-	filter   FilterFunc
-	debug    bool
-	monitor  bool
-	port     int
+	server      *socks5.Server
+	listener    net.Listener
+	filter      FilterFunc
+	dialTimeout time.Duration
+	keepAlive   time.Duration
+	debug       bool
+	monitor     bool
+	port        int
 }
 
 // NewSOCKSProxy creates a new SOCKS5 proxy with the given filter.
@@ -25,9 +32,26 @@ type SOCKSProxy struct {
 // If debug is true, all connections are logged.
 func NewSOCKSProxy(filter FilterFunc, debug, monitor bool) *SOCKSProxy {
 	return &SOCKSProxy{
-		filter:  filter,
-		debug:   debug,
-		monitor: monitor,
+		filter:      filter,
+		dialTimeout: defaultSOCKSDialTimeout,
+		keepAlive:   defaultSOCKSKeepAlive,
+		debug:       debug,
+		monitor:     monitor,
+	}
+}
+
+func (p *SOCKSProxy) upstreamDialer() *net.Dialer {
+	timeout := p.dialTimeout
+	if timeout <= 0 {
+		timeout = defaultSOCKSDialTimeout
+	}
+	keepAlive := p.keepAlive
+	if keepAlive == 0 {
+		keepAlive = defaultSOCKSKeepAlive
+	}
+	return &net.Dialer{
+		Timeout:   timeout,
+		KeepAlive: keepAlive,
 	}
 }
 
@@ -69,12 +93,14 @@ func (p *SOCKSProxy) Start() (int, error) {
 	p.listener = listener
 	p.port = listener.Addr().(*net.TCPAddr).Port
 
+	dialer := p.upstreamDialer()
 	server := socks5.NewServer(
 		socks5.WithRule(&fenceRuleSet{
 			filter:  p.filter,
 			debug:   p.debug,
 			monitor: p.monitor,
 		}),
+		socks5.WithDial(dialer.DialContext),
 	)
 	p.server = server
 
@@ -87,7 +113,7 @@ func (p *SOCKSProxy) Start() (int, error) {
 	}()
 
 	if p.debug {
-		fencelog.Printf("[fence:socks] SOCKS5 proxy listening on localhost:%d\n", p.port)
+		fencelog.Printf("[fence:socks] SOCKS5 proxy listening on 127.0.0.1:%d\n", p.port)
 	}
 	return p.port, nil
 }

@@ -108,7 +108,7 @@ func (p *HTTPProxy) Start() (int, error) {
 	}()
 
 	addr := listener.Addr().(*net.TCPAddr)
-	p.logDebug("HTTP proxy listening on localhost:%d", addr.Port)
+	p.logDebug("HTTP proxy listening on 127.0.0.1:%d", addr.Port)
 	return addr.Port, nil
 }
 

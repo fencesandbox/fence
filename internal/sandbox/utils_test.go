@@ -3,6 +3,7 @@ package sandbox
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -150,10 +151,10 @@ func TestGenerateProxyEnvVars(t *testing.T) {
 			socksPort: 0,
 			wantEnvs: []string{
 				"FENCE_SANDBOX=1",
-				"HTTP_PROXY=http://localhost:8080",
-				"HTTPS_PROXY=http://localhost:8080",
-				"http_proxy=http://localhost:8080",
-				"https_proxy=http://localhost:8080",
+				"HTTP_PROXY=http://127.0.0.1:8080",
+				"HTTPS_PROXY=http://127.0.0.1:8080",
+				"http_proxy=http://127.0.0.1:8080",
+				"https_proxy=http://127.0.0.1:8080",
 				"NO_PROXY=",
 				"no_proxy=",
 			},
@@ -168,9 +169,9 @@ func TestGenerateProxyEnvVars(t *testing.T) {
 			socksPort: 1080,
 			wantEnvs: []string{
 				"FENCE_SANDBOX=1",
-				"ALL_PROXY=socks5h://localhost:1080",
-				"all_proxy=socks5h://localhost:1080",
-				"FTP_PROXY=socks5h://localhost:1080",
+				"ALL_PROXY=socks5h://127.0.0.1:1080",
+				"all_proxy=socks5h://127.0.0.1:1080",
+				"FTP_PROXY=socks5h://127.0.0.1:1080",
 				"GIT_SSH_COMMAND=",
 			},
 			dontWant: []string{
@@ -184,9 +185,9 @@ func TestGenerateProxyEnvVars(t *testing.T) {
 			socksPort: 1080,
 			wantEnvs: []string{
 				"FENCE_SANDBOX=1",
-				"HTTP_PROXY=http://localhost:8080",
-				"HTTPS_PROXY=http://localhost:8080",
-				"ALL_PROXY=socks5h://localhost:1080",
+				"HTTP_PROXY=http://127.0.0.1:8080",
+				"HTTPS_PROXY=http://127.0.0.1:8080",
+				"ALL_PROXY=socks5h://127.0.0.1:1080",
 				"GIT_SSH_COMMAND=",
 			},
 		},
@@ -219,6 +220,17 @@ func TestGenerateProxyEnvVars(t *testing.T) {
 				}
 			}
 
+			// Proxy endpoints must address 127.0.0.1 (matching the IPv4-only listeners),
+			// never "localhost:" (which resolves ::1 first on macOS).
+			for _, env := range got {
+				if strings.HasPrefix(env, "NO_PROXY=") || strings.HasPrefix(env, "no_proxy=") {
+					continue
+				}
+				if strings.Contains(env, "localhost:") {
+					t.Errorf("GenerateProxyEnvVars(%d, %d) used localhost instead of 127.0.0.1 in %q", tt.httpPort, tt.socksPort, env)
+				}
+			}
+
 			// TMPDIR should always be set. Use /tmp/fence when available, fallback to /tmp otherwise.
 			tmpDirFound := false
 			for _, env := range got {
@@ -235,6 +247,39 @@ func TestGenerateProxyEnvVars(t *testing.T) {
 				t.Errorf("GenerateProxyEnvVars(%d, %d) missing TMPDIR env", tt.httpPort, tt.socksPort)
 			}
 		})
+	}
+}
+
+func TestGenerateProxyEnvVars_GitSSHCommand(t *testing.T) {
+	envs := GenerateProxyEnvVars(8080, 53712)
+	var gitSSH string
+	for _, env := range envs {
+		if v, ok := strings.CutPrefix(env, "GIT_SSH_COMMAND="); ok {
+			gitSSH = v
+			break
+		}
+	}
+	if gitSSH == "" {
+		t.Fatal("GIT_SSH_COMMAND not found in GenerateProxyEnvVars output")
+	}
+
+	wantNC := "nc"
+	if runtime.GOOS == "darwin" {
+		wantNC = "/usr/bin/nc"
+	}
+	wantSubstrings := []string{
+		"-o ConnectTimeout=15",
+		"-o ServerAliveInterval=10",
+		"-o ServerAliveCountMax=3",
+		"-o ProxyCommand='" + wantNC + " -X 5 -x 127.0.0.1:53712 %h %p'",
+	}
+	for _, want := range wantSubstrings {
+		if !strings.Contains(gitSSH, want) {
+			t.Errorf("GIT_SSH_COMMAND = %q, want substring %q", gitSSH, want)
+		}
+	}
+	if strings.Contains(gitSSH, "localhost") {
+		t.Errorf("GIT_SSH_COMMAND = %q, must not reference localhost", gitSSH)
 	}
 }
 

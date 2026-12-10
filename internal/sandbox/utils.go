@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -113,7 +114,7 @@ func GenerateProxyEnvVars(httpPort, socksPort int) []string {
 	)
 
 	if httpPort > 0 {
-		proxyURL := "http://localhost:" + itoa(httpPort)
+		proxyURL := "http://127.0.0.1:" + itoa(httpPort)
 		envVars = append(
 			envVars,
 			"HTTP_PROXY="+proxyURL,
@@ -124,7 +125,7 @@ func GenerateProxyEnvVars(httpPort, socksPort int) []string {
 	}
 
 	if socksPort > 0 {
-		socksURL := "socks5h://localhost:" + itoa(socksPort)
+		socksURL := "socks5h://127.0.0.1:" + itoa(socksPort)
 		envVars = append(
 			envVars,
 			"ALL_PROXY="+socksURL,
@@ -132,14 +133,26 @@ func GenerateProxyEnvVars(httpPort, socksPort int) []string {
 			"FTP_PROXY="+socksURL,
 			"ftp_proxy="+socksURL,
 		)
-		// Git SSH through SOCKS
+		// Git SSH through SOCKS5 with bounded handshake and keepalive timeouts.
+		// Use 127.0.0.1 (matching SOCKSProxy's IPv4-only listener) to avoid an
+		// IPv6 ::1 ECONNREFUSED retry and Apple /usr/bin/nc's stdout pollution.
 		envVars = append(
 			envVars,
-			"GIT_SSH_COMMAND=ssh -o ProxyCommand='nc -X 5 -x localhost:"+itoa(socksPort)+" %h %p'",
+			"GIT_SSH_COMMAND="+gitSSHCommand(socksPort),
 		)
 	}
 
 	return envVars
+}
+
+func gitSSHCommand(socksPort int) string {
+	ncBin := "nc"
+	if runtime.GOOS == "darwin" {
+		// Pin Apple's nc so Homebrew GNU netcat/ncat on PATH cannot shadow -X 5 -x.
+		ncBin = "/usr/bin/nc"
+	}
+	return "ssh -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=3" +
+		" -o ProxyCommand='" + ncBin + " -X 5 -x 127.0.0.1:" + itoa(socksPort) + " %h %p'"
 }
 
 // ensureSandboxTMPDIR ensures the dedicated sandbox TMPDIR exists and is usable.
