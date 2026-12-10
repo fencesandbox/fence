@@ -583,6 +583,11 @@ func GenerateSandboxProfile(params MacOSSandboxParams) string {
   )
 )
 
+; Allow read/write access to already-open file descriptors (/dev/fd/*) for
+; shell process substitution (>(...) and <(...)). XNU's fdesc enforces POSIX
+; access modes on the underlying fd so this cannot escalate a read-only fd.
+(allow file-read-data file-write-data (subpath "/dev/fd"))
+
 `)
 
 	if len(params.MachLookup) > 0 {

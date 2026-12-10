@@ -197,6 +197,36 @@ func TestMacOS_DefaultMachLookupAllowsDNSConfiguration(t *testing.T) {
 	}
 }
 
+// TestMacOS_DeviceFDRules verifies that generated profiles allow read/write
+// data access to /dev/fd across all filesystem read modes (needed for bash
+// process substitution >(...) and <(...), regression coverage for #234).
+func TestMacOS_DeviceFDRules(t *testing.T) {
+	const want = `(allow file-read-data file-write-data (subpath "/dev/fd"))`
+
+	tests := []struct {
+		name            string
+		defaultDenyRead bool
+		strictDenyRead  bool
+	}{
+		{name: "default mode"},
+		{name: "defaultDenyRead", defaultDenyRead: true},
+		{name: "strictDenyRead", defaultDenyRead: true, strictDenyRead: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			profile := GenerateSandboxProfile(MacOSSandboxParams{
+				Command:         "echo hi > >(cat)",
+				DefaultDenyRead: tt.defaultDenyRead,
+				StrictDenyRead:  tt.strictDenyRead,
+			})
+			if !strings.Contains(profile, want) {
+				t.Fatalf("profile should contain %q, got:\n%s", want, profile)
+			}
+		})
+	}
+}
+
 func TestMacOS_MachRegisterRules(t *testing.T) {
 	tests := []struct {
 		name         string
