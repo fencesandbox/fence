@@ -3,6 +3,9 @@
 /fence_*
 /fence-*
 
+# Local dev tools (gofumpt, golangci-lint)
+/.bin/
+
 # Tar archives
 *.tar.gz
 
