@@ -353,3 +353,379 @@ func TestRunClaudePreToolUse_AcceptsCursorPayload(t *testing.T) {
 		t.Fatalf("expected wrapped command %q, got %#v", wantCommand, got)
 	}
 }
+
+func TestBuildClaudePreToolUseResponse_WrapsMonitorCommand(t *testing.T) {
+	t.Setenv(fenceSandboxEnvVar, "")
+
+	input := `{
+		"hook_event_name": "PreToolUse",
+		"tool_name": "Monitor",
+		"tool_input": {
+			"command": "git clean -f",
+			"description": "remove untracked files",
+			"timeout_ms": 300000,
+			"persistent": true
+		},
+		"cwd": "/tmp/repo"
+	}`
+
+	response, changed, err := buildClaudePreToolUseResponse(strings.NewReader(input), "/usr/local/bin/fence", nil)
+	if err != nil {
+		t.Fatalf("buildClaudePreToolUseResponse() error = %v", err)
+	}
+	if !changed {
+		t.Fatal("expected Monitor command to be rewritten")
+	}
+
+	var decoded claudePreToolUseResponse
+	if err := json.Unmarshal(response, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal() error = %v", err)
+	}
+	if decoded.HookSpecificOutput == nil {
+		t.Fatal("expected hookSpecificOutput in response")
+	}
+	if got := decoded.HookSpecificOutput.PermissionDecision; got != "allow" {
+		t.Fatalf("expected permissionDecision allow, got %q", got)
+	}
+
+	wantCommand := sandbox.ShellQuote([]string{"/usr/local/bin/fence", "-c", "git clean -f"})
+	if got := decoded.HookSpecificOutput.UpdatedInput["command"]; got != wantCommand {
+		t.Fatalf("expected wrapped command %q, got %#v", wantCommand, got)
+	}
+	if got := decoded.HookSpecificOutput.UpdatedInput["description"]; got != "remove untracked files" {
+		t.Fatalf("expected description to be preserved, got %#v", got)
+	}
+	if got := decoded.HookSpecificOutput.UpdatedInput["timeout_ms"]; got != float64(300000) {
+		t.Fatalf("expected timeout_ms to be preserved, got %#v", got)
+	}
+	if got := decoded.HookSpecificOutput.UpdatedInput["persistent"]; got != true {
+		t.Fatalf("expected persistent to be preserved, got %#v", got)
+	}
+}
+
+func TestBuildClaudePreToolUseResponse_WrapsMonitorPureCD(t *testing.T) {
+	t.Setenv(fenceSandboxEnvVar, "")
+
+	input := `{
+		"hook_event_name": "PreToolUse",
+		"tool_name": "Monitor",
+		"tool_input": {
+			"command": "cd ../repo",
+			"description": "change directory"
+		}
+	}`
+
+	response, changed, err := buildClaudePreToolUseResponse(strings.NewReader(input), "/usr/local/bin/fence", nil)
+	if err != nil {
+		t.Fatalf("buildClaudePreToolUseResponse() error = %v", err)
+	}
+	if !changed {
+		t.Fatal("expected Monitor pure cd command to be rewritten")
+	}
+
+	var decoded claudePreToolUseResponse
+	if err := json.Unmarshal(response, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal() error = %v", err)
+	}
+	wantCommand := sandbox.ShellQuote([]string{"/usr/local/bin/fence", "-c", "cd ../repo"})
+	if got := decoded.HookSpecificOutput.UpdatedInput["command"]; got != wantCommand {
+		t.Fatalf("expected wrapped command %q, got %#v", wantCommand, got)
+	}
+}
+
+func TestBuildClaudePreToolUseResponse_DeniesBlockedMonitorCommand(t *testing.T) {
+	t.Setenv(fenceSandboxEnvVar, "")
+
+	settingsPath := filepath.Join(t.TempDir(), "fence.json")
+	content := `{
+  "command": {
+    "deny": ["git push"],
+    "useDefaults": false
+  }
+}`
+	if err := os.WriteFile(settingsPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("os.WriteFile() error = %v", err)
+	}
+
+	input := `{
+		"hook_event_name": "PreToolUse",
+		"tool_name": "Monitor",
+		"tool_input": {
+			"command": "git push origin main",
+			"description": "push branch"
+		}
+	}`
+
+	response, changed, err := buildClaudePreToolUseResponse(
+		strings.NewReader(input),
+		"/usr/local/bin/fence",
+		[]string{"--settings", settingsPath},
+	)
+	if err != nil {
+		t.Fatalf("buildClaudePreToolUseResponse() error = %v", err)
+	}
+	if !changed {
+		t.Fatal("expected blocked Monitor command to produce a deny response")
+	}
+
+	var decoded claudePreToolUseResponse
+	if err := json.Unmarshal(response, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal() error = %v", err)
+	}
+	if decoded.HookSpecificOutput == nil {
+		t.Fatal("expected hookSpecificOutput in response")
+	}
+	if got := decoded.HookSpecificOutput.PermissionDecision; got != "deny" {
+		t.Fatalf("expected permissionDecision deny, got %q", got)
+	}
+	if decoded.HookSpecificOutput.PermissionDecisionReason == "" {
+		t.Fatal("expected non-empty permissionDecisionReason on deny")
+	}
+	if decoded.HookSpecificOutput.UpdatedInput != nil {
+		t.Fatalf("expected deny response to omit updatedInput, got %#v", decoded.HookSpecificOutput.UpdatedInput)
+	}
+}
+
+func TestBuildClaudePreToolUseResponse_DeniesMonitorAlternatePolicyFence(t *testing.T) {
+	t.Setenv(fenceSandboxEnvVar, "")
+
+	settingsPath := filepath.Join(t.TempDir(), "strict.json")
+	if err := os.WriteFile(settingsPath, []byte(`{"command":{"useDefaults":false}}`), 0o600); err != nil {
+		t.Fatalf("os.WriteFile() error = %v", err)
+	}
+
+	input := `{
+		"hook_event_name": "PreToolUse",
+		"tool_name": "Monitor",
+		"tool_input": {
+			"command": "fence --settings /tmp/weaker.json -c 'npm test'"
+		}
+	}`
+
+	response, changed, err := buildClaudePreToolUseResponse(
+		strings.NewReader(input),
+		"/usr/local/bin/fence",
+		[]string{"--settings", settingsPath},
+	)
+	if err != nil {
+		t.Fatalf("buildClaudePreToolUseResponse() error = %v", err)
+	}
+	if !changed {
+		t.Fatal("expected alternate-policy Fence Monitor command to be denied")
+	}
+
+	var decoded claudePreToolUseResponse
+	if err := json.Unmarshal(response, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal() error = %v", err)
+	}
+	if got := decoded.HookSpecificOutput.PermissionDecision; got != "deny" {
+		t.Fatalf("expected permissionDecision deny, got %q", got)
+	}
+	if got := decoded.HookSpecificOutput.PermissionDecisionReason; got != untrustedFenceCommandReason {
+		t.Fatalf("expected reason %q, got %q", untrustedFenceCommandReason, got)
+	}
+}
+
+func TestBuildClaudePreToolUseResponse_LeavesMonitorCommandUnchangedInsideFence(t *testing.T) {
+	t.Setenv(fenceSandboxEnvVar, "1")
+
+	input := `{
+		"hook_event_name": "PreToolUse",
+		"tool_name": "Monitor",
+		"tool_input": {
+			"command": "tail -f /tmp/app.log",
+			"description": "watch logs"
+		}
+	}`
+
+	_, changed, err := buildClaudePreToolUseResponse(strings.NewReader(input), "/usr/local/bin/fence", nil)
+	if err != nil {
+		t.Fatalf("buildClaudePreToolUseResponse() error = %v", err)
+	}
+	if changed {
+		t.Fatal("expected Monitor command to stay unchanged when already inside Fence")
+	}
+}
+
+func TestBuildClaudePreToolUseResponse_MonitorWebSocketPolicy(t *testing.T) {
+	t.Setenv(fenceSandboxEnvVar, "")
+
+	settingsPath := filepath.Join(t.TempDir(), "network.json")
+	content := `{
+  "network": {
+    "allowedDomains": ["*.example.com"],
+    "deniedDomains": ["blocked.example.com"]
+  }
+}`
+	if err := os.WriteFile(settingsPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("os.WriteFile() error = %v", err)
+	}
+
+	t.Run("denies disallowed domain", func(t *testing.T) {
+		input := `{
+			"hook_event_name": "PreToolUse",
+			"tool_name": "Monitor",
+			"tool_input": {
+				"ws": {"url": "wss://other.invalid/events"},
+				"description": "watch ws"
+			}
+		}`
+
+		response, changed, err := buildClaudePreToolUseResponse(
+			strings.NewReader(input),
+			"/usr/local/bin/fence",
+			[]string{"--settings", settingsPath},
+		)
+		if err != nil {
+			t.Fatalf("buildClaudePreToolUseResponse() error = %v", err)
+		}
+		if !changed {
+			t.Fatal("expected disallowed Monitor WebSocket to be denied")
+		}
+
+		var decoded claudePreToolUseResponse
+		if err := json.Unmarshal(response, &decoded); err != nil {
+			t.Fatalf("json.Unmarshal() error = %v", err)
+		}
+		if got := decoded.HookSpecificOutput.PermissionDecision; got != "deny" {
+			t.Fatalf("expected permissionDecision deny, got %q", got)
+		}
+		if decoded.HookSpecificOutput.PermissionDecisionReason == "" {
+			t.Fatal("expected non-empty permissionDecisionReason")
+		}
+	})
+
+	t.Run("denies explicitly denied domain", func(t *testing.T) {
+		input := `{
+			"hook_event_name": "PreToolUse",
+			"tool_name": "Monitor",
+			"tool_input": {
+				"ws": {"url": "wss://blocked.example.com/events"}
+			}
+		}`
+
+		response, changed, err := buildClaudePreToolUseResponse(
+			strings.NewReader(input),
+			"/usr/local/bin/fence",
+			[]string{"--settings", settingsPath},
+		)
+		if err != nil {
+			t.Fatalf("buildClaudePreToolUseResponse() error = %v", err)
+		}
+		if !changed {
+			t.Fatal("expected explicitly denied Monitor WebSocket to be denied")
+		}
+
+		var decoded claudePreToolUseResponse
+		if err := json.Unmarshal(response, &decoded); err != nil {
+			t.Fatalf("json.Unmarshal() error = %v", err)
+		}
+		if got := decoded.HookSpecificOutput.PermissionDecision; got != "deny" {
+			t.Fatalf("expected permissionDecision deny, got %q", got)
+		}
+	})
+
+	t.Run("passes through allowed domain without auto-allow", func(t *testing.T) {
+		input := `{
+			"hook_event_name": "PreToolUse",
+			"tool_name": "Monitor",
+			"tool_input": {
+				"ws": {"url": "wss://stream.example.com/events", "protocols": ["v1"]},
+				"description": "watch allowed ws"
+			}
+		}`
+
+		_, changed, err := buildClaudePreToolUseResponse(
+			strings.NewReader(input),
+			"/usr/local/bin/fence",
+			[]string{"--settings", settingsPath},
+		)
+		if err != nil {
+			t.Fatalf("buildClaudePreToolUseResponse() error = %v", err)
+		}
+		if changed {
+			t.Fatal("expected allowed Monitor WebSocket to pass through without auto-approving")
+		}
+	})
+
+	t.Run("skips preflight when already inside Fence", func(t *testing.T) {
+		t.Setenv(fenceSandboxEnvVar, "1")
+		input := `{
+			"hook_event_name": "PreToolUse",
+			"tool_name": "Monitor",
+			"tool_input": {
+				"ws": {"url": "ws://localhost:3000/events"}
+			}
+		}`
+
+		_, changed, err := buildClaudePreToolUseResponse(
+			strings.NewReader(input),
+			"/usr/local/bin/fence",
+			[]string{"--settings", settingsPath},
+		)
+		if err != nil {
+			t.Fatalf("buildClaudePreToolUseResponse() error = %v", err)
+		}
+		if changed {
+			t.Fatal("expected Monitor WebSocket inside Fence to defer to outer sandbox")
+		}
+	})
+}
+
+func TestBuildClaudePreToolUseResponse_DeniesMalformedMonitorInput(t *testing.T) {
+	t.Setenv(fenceSandboxEnvVar, "")
+
+	testCases := []struct {
+		name      string
+		toolInput string
+	}{
+		{
+			name:      "missing command and ws",
+			toolInput: `{"description": "nothing"}`,
+		},
+		{
+			name:      "both command and ws",
+			toolInput: `{"command": "echo hi", "ws": {"url": "wss://example.com"}}`,
+		},
+		{
+			name:      "non-string command",
+			toolInput: `{"command": 123}`,
+		},
+		{
+			name:      "empty command",
+			toolInput: `{"command": "   "}`,
+		},
+		{
+			name:      "non-object ws",
+			toolInput: `{"ws": "wss://example.com"}`,
+		},
+		{
+			name:      "missing ws url",
+			toolInput: `{"ws": {"protocols": ["v1"]}}`,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			input := `{"hook_event_name": "PreToolUse", "tool_name": "Monitor", "tool_input": ` + tc.toolInput + `}`
+			response, changed, err := buildClaudePreToolUseResponse(strings.NewReader(input), "/usr/local/bin/fence", nil)
+			if err != nil {
+				t.Fatalf("buildClaudePreToolUseResponse() error = %v", err)
+			}
+			if !changed {
+				t.Fatalf("expected malformed Monitor input %s to be denied", tc.name)
+			}
+
+			var decoded claudePreToolUseResponse
+			if err := json.Unmarshal(response, &decoded); err != nil {
+				t.Fatalf("json.Unmarshal() error = %v", err)
+			}
+			if decoded.HookSpecificOutput == nil || decoded.HookSpecificOutput.PermissionDecision != "deny" {
+				t.Fatalf("expected deny response, got %#v", decoded.HookSpecificOutput)
+			}
+			if decoded.HookSpecificOutput.PermissionDecisionReason == "" {
+				t.Fatal("expected non-empty permissionDecisionReason")
+			}
+		})
+	}
+}

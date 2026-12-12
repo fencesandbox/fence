@@ -36,8 +36,8 @@ func TestHooksPrintCmd_PrintsClaudeHookConfig(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected hook group object, got %#v", preToolUse[0])
 	}
-	if got := group["matcher"]; got != "Bash" {
-		t.Fatalf("expected matcher Bash, got %#v", got)
+	if got := group["matcher"]; got != claudePreToolUseMatcher {
+		t.Fatalf("expected matcher %q, got %#v", claudePreToolUseMatcher, got)
 	}
 
 	nestedHooks, ok := group["hooks"].([]any)
@@ -268,6 +268,128 @@ func TestInstallClaudeHook_CreatesSettingsFile(t *testing.T) {
 	preToolUse, ok := hooks["PreToolUse"].([]any)
 	if !ok || len(preToolUse) != 1 {
 		t.Fatalf("expected one PreToolUse group, got %#v", hooks["PreToolUse"])
+	}
+	group := preToolUse[0].(map[string]any)
+	if got := group["matcher"]; got != claudePreToolUseMatcher {
+		t.Fatalf("expected matcher %q, got %#v", claudePreToolUseMatcher, got)
+	}
+}
+
+func TestInstallClaudeHook_UpgradesLegacyBashMatcher(t *testing.T) {
+	settingsPath := filepath.Join(t.TempDir(), ".claude", "settings.json")
+	content := `{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "` + claudeHookCommand() + `"
+          }
+        ]
+      }
+    ]
+  }
+}`
+	if err := os.MkdirAll(filepath.Dir(settingsPath), 0o750); err != nil {
+		t.Fatalf("os.MkdirAll() error = %v", err)
+	}
+	if err := os.WriteFile(settingsPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("os.WriteFile() error = %v", err)
+	}
+
+	changed, err := installClaudeHook(settingsPath)
+	if err != nil {
+		t.Fatalf("installClaudeHook() error = %v", err)
+	}
+	if !changed {
+		t.Fatal("expected install to upgrade legacy Bash matcher to Bash|Monitor")
+	}
+
+	doc := readHooksTestJSONFile(t, settingsPath)
+	hooks := doc["hooks"].(map[string]any)
+	preToolUse := hooks["PreToolUse"].([]any)
+	if len(preToolUse) != 1 {
+		t.Fatalf("expected one PreToolUse group after upgrade, got %d", len(preToolUse))
+	}
+	group := preToolUse[0].(map[string]any)
+	if got := group["matcher"]; got != claudePreToolUseMatcher {
+		t.Fatalf("expected upgraded matcher %q, got %#v", claudePreToolUseMatcher, got)
+	}
+
+	changed, err = installClaudeHook(settingsPath)
+	if err != nil {
+		t.Fatalf("second installClaudeHook() error = %v", err)
+	}
+	if changed {
+		t.Fatal("expected second install after upgrade to be a no-op")
+	}
+}
+
+func TestInstallClaudeHook_UpgradesLegacyBashMatcherPreservingCustomHooks(t *testing.T) {
+	settingsPath := filepath.Join(t.TempDir(), ".claude", "settings.json")
+	content := `{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "` + claudeHookCommand() + `"
+          },
+          {
+            "type": "command",
+            "command": "echo custom"
+          }
+        ]
+      }
+    ]
+  }
+}`
+	if err := os.MkdirAll(filepath.Dir(settingsPath), 0o750); err != nil {
+		t.Fatalf("os.MkdirAll() error = %v", err)
+	}
+	if err := os.WriteFile(settingsPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("os.WriteFile() error = %v", err)
+	}
+
+	changed, err := installClaudeHook(settingsPath)
+	if err != nil {
+		t.Fatalf("installClaudeHook() error = %v", err)
+	}
+	if !changed {
+		t.Fatal("expected install to upgrade legacy Bash matcher")
+	}
+
+	doc := readHooksTestJSONFile(t, settingsPath)
+	hooks := doc["hooks"].(map[string]any)
+	preToolUse := hooks["PreToolUse"].([]any)
+	if len(preToolUse) != 2 {
+		t.Fatalf("expected custom Bash group plus upgraded Fence group, got %d", len(preToolUse))
+	}
+
+	legacyGroup := preToolUse[0].(map[string]any)
+	if got := legacyGroup["matcher"]; got != "Bash" {
+		t.Fatalf("expected custom hook group matcher Bash, got %#v", got)
+	}
+	legacyHooks := legacyGroup["hooks"].([]any)
+	if len(legacyHooks) != 1 || legacyHooks[0].(map[string]any)["command"] != "echo custom" {
+		t.Fatalf("expected custom hook to be preserved, got %#v", legacyHooks)
+	}
+
+	fenceGroup := preToolUse[1].(map[string]any)
+	if got := fenceGroup["matcher"]; got != claudePreToolUseMatcher {
+		t.Fatalf("expected upgraded Fence matcher %q, got %#v", claudePreToolUseMatcher, got)
+	}
+
+	changed, err = installClaudeHook(settingsPath)
+	if err != nil {
+		t.Fatalf("second installClaudeHook() error = %v", err)
+	}
+	if changed {
+		t.Fatal("expected second install after upgrade to be a no-op")
 	}
 }
 

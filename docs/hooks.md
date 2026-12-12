@@ -16,7 +16,7 @@ you also need multi-token command denies like `git push`, `gh repo create`, or
 
 | Integration | Hook surface | Command policy | Runtime network/filesystem for allowed shell commands | Preflights file/network tool inputs | Main caveat |
 |---|---|---|---|---|---|
-| Claude Code | `PreToolUse` for `Bash` | Denies blocked commands or rewrites allowed commands to `fence -c ...` | Yes, for hooked `Bash` commands | No | Covers shell tool calls, not native editor or agent file operations |
+| Claude Code | `PreToolUse` for `Bash\|Monitor` | Denies blocked commands or rewrites allowed commands to `fence -c ...` | Yes, for hooked `Bash` and `Monitor` shell commands | `Monitor` WebSocket URLs only | Covers `Bash` and `Monitor` tool calls, not native editor/file operations, `WebFetch`, or Claude-launched MCP servers |
 | Codex | `PreToolUse` for `Bash` | Denies blocked commands (intent-only by default); optional `--wrap` rewrites to `fence -c ...` | Only with `--wrap` / `FENCE_CODEX_WRAP=1`, and only when Codex's own sandbox is disabled | No | Default Codex sandbox blocks nested Fence proxy binds; trust via `/hooks`; incomplete `unified_exec` interception; `apply_patch` not covered |
 | Cursor | `preToolUse` for `Shell` | Denies blocked commands or rewrites allowed commands to `fence -c ...` | Yes, for hooked `Shell` commands | No | Covers Cursor shell tool calls, not arbitrary IDE behavior |
 | OpenCode | `tool.execute.before` plugin for `bash` | Denies blocked commands or rewrites allowed commands to `fence -c ...` | Yes, for hooked `bash` commands | No | User-typed `!` commands bypass the plugin |
@@ -68,7 +68,7 @@ defaults to intent-only deny checks.
 
 ### Claude Code
 
-Claude Code uses `PreToolUse` for `Bash` and calls
+Claude Code uses `PreToolUse` with matcher `Bash|Monitor` and calls
 `fence --claude-pre-tool-use`:
 
 ```bash
@@ -78,6 +78,21 @@ fence hooks uninstall --claude
 ```
 
 Default file: `~/.claude/settings.json`.
+
+Both `Bash` commands and `Monitor` shell commands are checked against Fence
+command policy and rewritten to `fence -c "..."` so runtime filesystem and
+network restrictions apply. `Monitor` WebSocket (`ws.url`) targets are
+preflighted against Fence's network domain policy (`network.allowedDomains` /
+`deniedDomains`).
+
+> [!NOTE]
+> **Upgrading from an earlier hook install:** Older versions of Fence
+> registered a `Bash`-only matcher, under which Claude Code ignores hook
+> `updatedInput` rewrites for `Monitor` commands. Re-run
+> `fence hooks install --claude` after upgrading to update the matcher in
+> `~/.claude/settings.json` to `Bash|Monitor`. For isolation of non-shell tools
+> (native file/editor tools, `WebFetch`, and Claude-launched MCP servers),
+> prefer whole-agent wrapping (`fence -- claude`).
 
 ### Codex
 
