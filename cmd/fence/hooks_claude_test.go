@@ -11,7 +11,15 @@ import (
 	"github.com/fencesandbox/fence/internal/sandbox"
 )
 
+func isolateClaudeHookTestHome(t *testing.T) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+}
+
 func TestBuildClaudePreToolUseResponse_WrapsBashCommand(t *testing.T) {
+	isolateClaudeHookTestHome(t)
 	t.Setenv(fenceSandboxEnvVar, "")
 
 	input := `{
@@ -61,6 +69,7 @@ func TestBuildClaudePreToolUseResponse_WrapsBashCommand(t *testing.T) {
 }
 
 func TestBuildClaudePreToolUseResponse_SkipsPureCD(t *testing.T) {
+	isolateClaudeHookTestHome(t)
 	input := `{
 		"hook_event_name": "PreToolUse",
 		"tool_name": "Bash",
@@ -79,6 +88,7 @@ func TestBuildClaudePreToolUseResponse_SkipsPureCD(t *testing.T) {
 }
 
 func TestBuildClaudePreToolUseResponse_SkipsAlreadyFencedCommand(t *testing.T) {
+	isolateClaudeHookTestHome(t)
 	input := `{
 		"hook_event_name": "PreToolUse",
 		"tool_name": "Bash",
@@ -166,6 +176,7 @@ func TestBuildClaudePreToolUseResponse_InvalidJSON(t *testing.T) {
 }
 
 func TestBuildClaudePreToolUseResponse_LeavesCommandUnchangedInsideFence(t *testing.T) {
+	isolateClaudeHookTestHome(t)
 	t.Setenv(fenceSandboxEnvVar, "1")
 
 	input := `{
@@ -321,6 +332,7 @@ func TestBuildClaudePreToolUseResponse_UsesPayloadCWDForOuterDeny(t *testing.T) 
 }
 
 func TestRunClaudePreToolUse_AcceptsCursorPayload(t *testing.T) {
+	isolateClaudeHookTestHome(t)
 	t.Setenv(fenceSandboxEnvVar, "")
 
 	input := `{
@@ -355,6 +367,7 @@ func TestRunClaudePreToolUse_AcceptsCursorPayload(t *testing.T) {
 }
 
 func TestBuildClaudePreToolUseResponse_WrapsMonitorCommand(t *testing.T) {
+	isolateClaudeHookTestHome(t)
 	t.Setenv(fenceSandboxEnvVar, "")
 
 	input := `{
@@ -366,7 +379,7 @@ func TestBuildClaudePreToolUseResponse_WrapsMonitorCommand(t *testing.T) {
 			"timeout_ms": 300000,
 			"persistent": true
 		},
-		"cwd": "/tmp/repo"
+		"cwd": "` + t.TempDir() + `"
 	}`
 
 	response, changed, err := buildClaudePreToolUseResponse(strings.NewReader(input), "/usr/local/bin/fence", nil)
@@ -404,6 +417,7 @@ func TestBuildClaudePreToolUseResponse_WrapsMonitorCommand(t *testing.T) {
 }
 
 func TestBuildClaudePreToolUseResponse_WrapsMonitorPureCD(t *testing.T) {
+	isolateClaudeHookTestHome(t)
 	t.Setenv(fenceSandboxEnvVar, "")
 
 	input := `{
@@ -527,6 +541,7 @@ func TestBuildClaudePreToolUseResponse_DeniesMonitorAlternatePolicyFence(t *test
 }
 
 func TestBuildClaudePreToolUseResponse_LeavesMonitorCommandUnchangedInsideFence(t *testing.T) {
+	isolateClaudeHookTestHome(t)
 	t.Setenv(fenceSandboxEnvVar, "1")
 
 	input := `{
