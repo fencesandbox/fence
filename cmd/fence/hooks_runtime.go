@@ -26,9 +26,10 @@ type hookFenceOptions struct {
 }
 
 type shellHookRequest struct {
-	Command   string
-	CWD       string
-	ToolInput map[string]any
+	Command             string
+	CWD                 string
+	ToolInput           map[string]any
+	SkipPureCDExemption bool
 }
 
 type shellHookResult struct {
@@ -92,15 +93,18 @@ func evaluateShellHookRequest(request shellHookRequest, fenceExePath string, ext
 		return shellHookResult{}, false, nil
 	}
 
-	blocked, err := isHookCommandBlocked(request.Command, request.CWD, extraFenceArgs)
+	denyReason, blocked, err := checkHookCommandBlocked(request.Command, request.CWD, extraFenceArgs)
 	if err != nil {
 		return shellHookResult{}, false, err
 	}
 	if blocked {
-		return shellHookResult{Decision: hookShellDeny}, true, nil
+		return shellHookResult{
+			Decision: hookShellDeny,
+			Reason:   denyReason,
+		}, true, nil
 	}
 
-	if isPureCDCommand(trimmed) || isTrustedFencedCommand(trimmed, fenceExePath, extraFenceArgs) {
+	if (!request.SkipPureCDExemption && isPureCDCommand(trimmed)) || isTrustedFencedCommand(trimmed, fenceExePath, extraFenceArgs) {
 		return shellHookResult{}, false, nil
 	}
 	if isAlreadyFencedCommand(trimmed, request.CWD, fenceExePath) {
@@ -140,17 +144,25 @@ func buildCompatiblePreToolUseResponse(stdin io.Reader, fenceExePath string, ext
 }
 
 func isHookCommandBlocked(command, commandCWD string, extraFenceArgs []string) (bool, error) {
+	_, blocked, err := checkHookCommandBlocked(command, commandCWD, extraFenceArgs)
+	return blocked, err
+}
+
+func checkHookCommandBlocked(command, commandCWD string, extraFenceArgs []string) (string, bool, error) {
 	hookOptions, err := parseHookFenceOptionsArgs(extraFenceArgs)
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 
 	activeConfig, err := loadActiveConfigAudit(commandCWD, hookOptions.SettingsPath, hookOptions.TemplateName)
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 
-	return sandbox.CheckCommand(command, activeConfig.Config) != nil, nil
+	if checkErr := sandbox.CheckCommand(command, activeConfig.Config); checkErr != nil {
+		return checkErr.Error(), true, nil
+	}
+	return "", false, nil
 }
 
 func extractHookCommandCWD(toolInput map[string]any, fallback string) string {

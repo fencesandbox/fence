@@ -162,9 +162,15 @@ func buildWindsurfHooksConfigWithOptions(hookOptions hookFenceOptions) map[strin
 	return map[string]any{"hooks": hooks}
 }
 
+const (
+	claudePreToolUseMatcher = "Bash|Monitor"
+	codexPreToolUseMatcher  = "Bash"
+	cursorPreToolUseMatcher = "Shell"
+)
+
 func buildClaudePreToolUseHookGroupWithOptions(hookOptions hookFenceOptions) map[string]any {
 	return map[string]any{
-		"matcher": "Bash",
+		"matcher": claudePreToolUseMatcher,
 		"hooks": []any{
 			map[string]any{
 				"type":    "command",
@@ -173,8 +179,6 @@ func buildClaudePreToolUseHookGroupWithOptions(hookOptions hookFenceOptions) map
 		},
 	}
 }
-
-const codexPreToolUseMatcher = "Bash"
 
 func buildCodexPreToolUseHookGroupWithOptions(hookOptions hookFenceOptions) map[string]any {
 	return map[string]any{
@@ -191,7 +195,7 @@ func buildCodexPreToolUseHookGroupWithOptions(hookOptions hookFenceOptions) map[
 
 func buildCursorPreToolUseHookGroupWithOptions(hookOptions hookFenceOptions) map[string]any {
 	return map[string]any{
-		"matcher": "Shell",
+		"matcher": cursorPreToolUseMatcher,
 		"command": cursorHookCommandWithOptions(hookOptions),
 	}
 }
@@ -276,7 +280,7 @@ func installClaudeHookWithOptions(path string, hookOptions hookFenceOptions) (bo
 	}
 
 	desiredCommand := claudeHookCommandWithOptions(hookOptions)
-	summary := summarizeHookCommands(preToolUse, desiredCommand, isClaudeHookCommand)
+	summary := summarizeHookCommands(preToolUse, claudePreToolUseMatcher, desiredCommand, isClaudeHookCommand)
 	if summary.Total == 1 && summary.Exact == 1 {
 		return false, nil
 	}
@@ -320,7 +324,7 @@ func installCodexHookWithOptions(path string, hookOptions hookFenceOptions) (boo
 	}
 
 	desiredCommand := codexHookCommandWithOptions(hookOptions)
-	summary := summarizeHookCommands(preToolUse, desiredCommand, isCodexHookCommand)
+	summary := summarizeHookCommands(preToolUse, codexPreToolUseMatcher, desiredCommand, isCodexHookCommand)
 	if summary.Total == 1 && summary.Exact == 1 {
 		return false, nil
 	}
@@ -368,7 +372,7 @@ func installCursorHookWithOptions(path string, hookOptions hookFenceOptions) (bo
 	}
 
 	desiredCommand := cursorHookCommandWithOptions(hookOptions)
-	summary := summarizeHookCommands(preToolUse, desiredCommand, isCursorHookCommand)
+	summary := summarizeHookCommands(preToolUse, cursorPreToolUseMatcher, desiredCommand, isCursorHookCommand)
 	if summary.Total == 1 && summary.Exact == 1 {
 		return false, nil
 	}
@@ -409,7 +413,7 @@ func installWindsurfHook(path string, hookOptions hookFenceOptions) (bool, error
 		if err != nil {
 			return false, err
 		}
-		summary := summarizeHookCommands(entries, desiredCommand, isWindsurfHookCommand)
+		summary := summarizeHookCommands(entries, "", desiredCommand, isWindsurfHookCommand)
 		if summary.Total == 1 && summary.Exact == 1 {
 			continue
 		}

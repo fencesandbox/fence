@@ -131,14 +131,14 @@ func getJSONArrayField(doc map[string]any, key string, label string) ([]any, err
 	return []any{}, nil
 }
 
-func summarizeHookCommands(hookGroups []any, desiredCommand string, matcher func(string) bool) hookCommandSummary {
+func summarizeHookCommands(hookGroups []any, desiredGroupMatcher, desiredCommand string, matcher func(string) bool) hookCommandSummary {
 	var summary hookCommandSummary
 	for _, groupValue := range hookGroups {
 		group, ok := groupValue.(map[string]any)
 		if !ok {
 			continue
 		}
-		groupSummary := summarizeCommandsInHookGroup(group, desiredCommand, matcher)
+		groupSummary := summarizeCommandsInHookGroup(group, desiredGroupMatcher, desiredCommand, matcher)
 		summary.Total += groupSummary.Total
 		summary.Exact += groupSummary.Exact
 	}
@@ -165,13 +165,22 @@ func removeHookCommands(hookGroups []any, matcher func(string) bool) ([]any, boo
 	return filteredGroups, removed
 }
 
-func summarizeCommandsInHookGroup(group map[string]any, desiredCommand string, matcher func(string) bool) hookCommandSummary {
+func groupMatcherMatches(group map[string]any, desiredGroupMatcher string) bool {
+	if desiredGroupMatcher == "" {
+		return true
+	}
+	groupMatcher, ok := group["matcher"].(string)
+	return ok && groupMatcher == desiredGroupMatcher
+}
+
+func summarizeCommandsInHookGroup(group map[string]any, desiredGroupMatcher, desiredCommand string, matcher func(string) bool) hookCommandSummary {
 	var summary hookCommandSummary
+	matcherMatches := groupMatcherMatches(group, desiredGroupMatcher)
 
 	if command, ok := group["command"].(string); ok {
 		if matcher(command) {
 			summary.Total++
-			if command == desiredCommand {
+			if matcherMatches && command == desiredCommand {
 				summary.Exact++
 			}
 		}
@@ -190,7 +199,7 @@ func summarizeCommandsInHookGroup(group map[string]any, desiredCommand string, m
 		command, ok := hook["command"].(string)
 		if hook["type"] == "command" && ok && matcher(command) {
 			summary.Total++
-			if command == desiredCommand {
+			if matcherMatches && command == desiredCommand {
 				summary.Exact++
 			}
 		}
