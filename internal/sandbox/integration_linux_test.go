@@ -736,6 +736,38 @@ func TestLinux_DenyReadBlocksDirectories(t *testing.T) {
 	assertBlocked(t, result)
 }
 
+func TestLinux_DefaultDenyReadKeepsSymlinkedWorkingDirectory(t *testing.T) {
+	skipIfAlreadySandboxed(t)
+
+	// /tmp has its own mount handling, which can keep the alias visible.
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skipf("home unavailable: %v", err)
+	}
+	root, err := os.MkdirTemp(home, ".fence-symlink-*")
+	if err != nil {
+		t.Skipf("cannot create workspace under home: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	realParent := filepath.Join(root, "Seafile", "main")
+	project := filepath.Join(realParent, "Default Project")
+	createTestFile(t, project, "marker.txt", "project file")
+	alias := filepath.Join(root, "main")
+	if err := os.Symlink(realParent, alias); err != nil {
+		t.Fatal(err)
+	}
+
+	settings := createTestFile(t, root, "settings.json", `{"filesystem":{"defaultDenyRead":true,"allowWrite":["."]}}`)
+	fence := buildFenceCLIBinary(t)
+	cmd := exec.Command(fence, "-s", settings, "--", "cat", "marker.txt") //nolint:gosec // test-built CLI and fixture
+	cmd.Dir = filepath.Join(alias, "Default Project")
+	cmd.Env = append(os.Environ(), "PWD="+cmd.Dir, "HOME="+root)
+	out, err := cmd.CombinedOutput()
+	if err != nil || string(out) != "project file" {
+		t.Fatalf("read relative to symlinked workspace: %v, output %q", err, out)
+	}
+}
+
 // TestLinux_DefaultDenyReadDoesNotExposeDangerousHomeFiles verifies that
 // mandatory dangerous-path protection does not re-expose files in defaultDenyRead mode.
 func TestLinux_DefaultDenyReadDoesNotExposeDangerousHomeFiles(t *testing.T) {

@@ -293,6 +293,11 @@ exec enforcement then branches based on `command.runtimeExecPolicy`: either
 path-based bind masking (`path`) or Linux-only argv-aware seccomp supervision
 (`argv`).
 
+In `defaultDenyRead` mode, a working directory reached through a symlink
+is passed to bubblewrap as `--chdir` with its physical path. This matches
+the resolved workspace mount without exposing the symlink's parent.
+If the mount is absent, bubblewrap fails instead of starting in another directory.
+
 ```mermaid
 flowchart TB
     subgraph Host

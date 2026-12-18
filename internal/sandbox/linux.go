@@ -1046,6 +1046,12 @@ func WrapCommandLinuxWithOptions(cfg *config.Config, command string, bridge *Lin
 	strictDenyRead := cfg != nil && cfg.Filesystem.StrictDenyRead
 
 	if defaultDenyRead {
+		// Mounts use resolved paths. If the logical cwd includes a symlink
+		// outside those mounts, bubblewrap otherwise falls back to $HOME or /.
+		if physical, err := filepath.EvalSymlinks(cwd); err == nil && physical != cwd {
+			bwrapArgs = append(bwrapArgs, "--chdir", physical)
+		}
+
 		// In defaultDenyRead mode, we only bind essential system paths read-only
 		// and user-specified allowRead paths. Everything else is inaccessible.
 		if opts.Debug {
