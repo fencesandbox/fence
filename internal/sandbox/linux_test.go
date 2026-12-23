@@ -87,6 +87,105 @@ func TestResolvePathForMount_PathWithSymlinkAncestor(t *testing.T) {
 	}
 }
 
+func TestAppendLinuxPathSymlinks_RecreatesTraversedLinks(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("failed to resolve temp dir: %v", err)
+	}
+	realDir := filepath.Join(root, "real", "dir")
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatalf("failed to create real directory: %v", err)
+	}
+	// alias -> <root>/mid (absolute), mid -> real (relative), real/link -> dir
+	for link, target := range map[string]string{
+		filepath.Join(root, "alias"):        filepath.Join(root, "mid"),
+		filepath.Join(root, "mid"):          "real",
+		filepath.Join(root, "real", "link"): "dir",
+		filepath.Join(root, "loop"):         "loop",
+	} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatalf("failed to create symlink %s: %v", link, err)
+		}
+	}
+
+	seen := make(map[string]bool)
+	got := appendLinuxPathSymlinks(nil, filepath.Join(root, "alias", "link"), nil, seen)
+	want := []string{
+		"--symlink", filepath.Join(root, "mid"), filepath.Join(root, "alias"),
+		"--symlink", "real", filepath.Join(root, "mid"),
+		"--symlink", "dir", filepath.Join(root, "real", "link"),
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("appendLinuxPathSymlinks() = %q, want %q", got, want)
+	}
+
+	// Already-emitted links are not repeated.
+	if got := appendLinuxPathSymlinks(nil, filepath.Join(root, "mid", "dir"), nil, seen); len(got) != 0 {
+		t.Fatalf("expected no duplicate symlinks, got %q", got)
+	}
+	// Links below a skip root are left to that mount.
+	got = appendLinuxPathSymlinks(nil, filepath.Join(root, "alias", "dir"), []string{filepath.Join(root, "mid")}, map[string]bool{})
+	want = []string{"--symlink", filepath.Join(root, "mid"), filepath.Join(root, "alias")}
+	if !slices.Equal(got, want) {
+		t.Fatalf("appendLinuxPathSymlinks() with skip root = %q, want %q", got, want)
+	}
+	// Symlink loops and missing paths are ignored.
+	for _, path := range []string{filepath.Join(root, "loop"), filepath.Join(root, "missing")} {
+		if got := appendLinuxPathSymlinks(nil, path, nil, map[string]bool{}); len(got) != 0 {
+			t.Fatalf("expected no symlinks for %s, got %q", path, got)
+		}
+	}
+}
+
+func TestWrapCommandLinuxWithOptions_StrictDenyReadRecreatesAllowReadSymlinks(t *testing.T) {
+	if _, err := exec.LookPath("bwrap"); err != nil {
+		t.Skip("bwrap not available")
+	}
+	// Not t.TempDir(): links under /tmp are skipped because of --tmpfs /tmp.
+	root, err := os.MkdirTemp(".", "symlink-test-")
+	if err != nil {
+		t.Fatalf("failed to create test dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	if root, err = filepath.EvalSymlinks(root); err == nil {
+		root, err = filepath.Abs(root)
+	}
+	if err != nil {
+		t.Fatalf("failed to resolve test dir: %v", err)
+	}
+	realDir := filepath.Join(root, "real")
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatalf("failed to create real directory: %v", err)
+	}
+	aliasDir := filepath.Join(root, "alias")
+	if err := os.Symlink("real", aliasDir); err != nil {
+		t.Fatalf("failed to create alias symlink: %v", err)
+	}
+
+	cfg := &config.Config{
+		Filesystem: config.FilesystemConfig{
+			DefaultDenyRead: true,
+			StrictDenyRead:  true,
+			AllowRead:       []string{aliasDir},
+		},
+	}
+	cmd, err := WrapCommandLinuxWithOptions(cfg, "echo ok", nil, nil, LinuxSandboxOptions{
+		ShellMode:  ShellModeDefault,
+		HelperPath: testLinuxHelperPath(t),
+	})
+	if err != nil {
+		t.Fatalf("WrapCommandLinuxWithOptions failed: %v", err)
+	}
+	symlink := strings.Index(cmd, ShellQuote([]string{"--symlink", "real", aliasDir}))
+	bind := strings.Index(cmd, ShellQuote([]string{"--ro-bind", realDir, realDir}))
+	if symlink < 0 || bind < 0 || symlink > bind {
+		t.Fatalf("expected alias symlink before canonical read-only bind: %s", cmd)
+	}
+	if strings.Contains(cmd, ShellQuote([]string{"--ro-bind", aliasDir, aliasDir})) {
+		t.Fatalf("alias must not be bound as a second mount: %s", cmd)
+	}
+}
+
 func TestResolvePathForMount_NonexistentPath(t *testing.T) {
 	got, ok := resolvePathForMount(filepath.Join(t.TempDir(), "missing"))
 	if ok {

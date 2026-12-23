@@ -643,6 +643,44 @@ func isSymlink(path string) bool {
 	return info.Mode()&os.ModeSymlink != 0
 }
 
+// appendLinuxPathSymlinks appends --symlink args for every symlink traversed
+// while resolving path, including links inside link targets.
+// Links at or below a skipRoots entry are left out because that mount already provides (or replaces) them.
+func appendLinuxPathSymlinks(args []string, path string, skipRoots []string, seen map[string]bool) []string {
+	if !filepath.IsAbs(path) {
+		return args
+	}
+	if _, err := filepath.EvalSymlinks(path); err != nil {
+		return args // missing path or symlink loop
+	}
+	current := "/"
+	for _, part := range strings.Split(filepath.Clean(path), "/") {
+		if part == "" {
+			continue
+		}
+		next := filepath.Join(current, part)
+		target, err := os.Readlink(next)
+		if err != nil {
+			current = next // not a symlink
+			continue
+		}
+		if !seen[next] {
+			seen[next] = true
+			if !slices.ContainsFunc(skipRoots, func(root string) bool { return linuxPathContains(root, next) }) {
+				args = append(args, "--symlink", target, next)
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(current, target)
+			}
+			args = appendLinuxPathSymlinks(args, target, skipRoots, seen)
+		}
+		if current, err = filepath.EvalSymlinks(next); err != nil {
+			return args
+		}
+	}
+	return args
+}
+
 // resolvePathForMount canonicalizes a path before mounting over it.
 // bubblewrap can fail when destination paths include symlink components
 // (common on usr-merged distros, e.g. /bin -> /usr/bin), so always prefer the
@@ -1066,6 +1104,11 @@ func WrapCommandLinuxWithOptions(cfg *config.Config, command string, bridge *Lin
 			}
 		}
 
+		// Remember where in the args list we insert the symlink flags that are created below
+		// The symlink args go before binds so that the empty DEST directory that the symlinks create
+		// is later overwritten by the mount. Otherwise, we'd get EEXIST
+		symlinkInsertAt := len(bwrapArgs)
+
 		// Track bound paths to avoid duplicate mounts across allowRead, allowExecute, and wslInterop
 		boundPaths := make(map[string]bool)
 
@@ -1116,6 +1159,27 @@ func WrapCommandLinuxWithOptions(cfg *config.Config, command string, bridge *Lin
 		if wslInterop && fileExists("/init") && !boundPaths["/init"] {
 			boundPaths["/init"] = true
 			bwrapArgs = append(bwrapArgs, "--ro-bind", "/init", "/init")
+		}
+
+		// Recreate symlinks that point to destinations which are bound.
+		// This will never expose new files, only links to bound files.
+		if cfg != nil {
+			// Directories that are mounted later anyways
+			skipRoots := []string{"/dev", "/proc", "/tmp"}
+			if !strictDenyRead {
+				skipRoots = append(skipRoots, GetDefaultReadablePaths()...)
+			}
+
+			var symlinkArgs []string
+			seenSymlinks := make(map[string]bool)
+			for _, p := range slices.Concat(cfg.Filesystem.AllowRead, cfg.Filesystem.AllowExecute) {
+				// Symlink only to paths that are actually bound
+				if !ContainsGlobChars(p) && boundPaths[NormalizePath(p)] {
+					symlinkArgs = appendLinuxPathSymlinks(symlinkArgs, expandPath(p), skipRoots, seenSymlinks)
+				}
+			}
+			// Inset before the bind arguments
+			bwrapArgs = slices.Insert(bwrapArgs, symlinkInsertAt, symlinkArgs...)
 		}
 	} else {
 		// Default mode: bind entire root filesystem read-only
