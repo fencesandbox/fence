@@ -40,6 +40,10 @@
       // Copilot
       "*.githubcopilot.com",
 
+      // Command Code
+      "commandcode.ai",
+      "*.commandcode.ai",
+
       // Git hosting
       "github.com",
       "api.github.com",
@@ -119,6 +123,9 @@
       // Kiro CLI
       "~/.kiro/**",
       "~/Library/Application Support/kiro-cli/**",
+
+      // Command Code
+      "~/.commandcode/**",
 
       // Package manager caches
       "~/.npm/_cacache",
