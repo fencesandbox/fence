@@ -142,7 +142,7 @@ func TestWrapCommandLinuxWithOptions_StrictDenyReadRecreatesAllowReadSymlinks(t 
 		t.Skip("bwrap not available")
 	}
 	// Not t.TempDir(): links under /tmp are skipped because of --tmpfs /tmp.
-	root, err := os.MkdirTemp(".", "symlink-test-")
+	root, err := os.MkdirTemp("/var/tmp", "symlink-test-")
 	if err != nil {
 		t.Fatalf("failed to create test dir: %v", err)
 	}
